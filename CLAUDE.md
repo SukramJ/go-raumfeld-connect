@@ -55,7 +55,7 @@ make lint           # golangci-lint run ./...
 make vuln           # govulncheck ./...
 make licenses       # go-licenses check, forbids GPL/AGPL/LGPL(reciprocal)/MPL deps
 make check          # vet + fmt-check + lint + test — the pre-commit/pre-push gate
-make release        # cross-compile linux/amd64, linux/arm64, linux/arm, darwin/arm64 archives into dist/
+make release        # cross-compile linux/amd64, linux/arm64, darwin/arm64 archives into dist/
 make setup          # install gofumpt/goimports/golangci-lint/govulncheck/go-licenses + git hooks
 make tidy           # go mod tidy
 make clean          # remove bin/, dist/, coverage.out

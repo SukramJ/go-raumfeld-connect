@@ -47,7 +47,7 @@ curl -sSfL https://raw.githubusercontent.com/SukramJ/go-raumfeld-connect/main/sc
 
 The wizard prompts read from `/dev/tty`, so they work over the
 `curl | bash` pipe. An existing `/etc/go-raumfeld-connect/raumfeld-connect.env`
-is never touched. Supports `linux/amd64`, `linux/arm64` and `linux/arm`.
+is never touched. Supports `linux/amd64` and `linux/arm64`.
 
 Network: the machine needs a fixed LAN address. The Raumfeld host fetches
 the audio from it on TCP 59317, AirPlay senders reach it on TCP 7000 and

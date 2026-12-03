@@ -35,7 +35,7 @@ LDFLAGS := -s -w \
 GO_BUILD_FLAGS := -trimpath -ldflags="$(LDFLAGS)"
 
 DIST_DIR         := dist
-RELEASE_TARGETS  ?= linux/amd64 linux/arm64 linux/arm darwin/arm64
+RELEASE_TARGETS  ?= linux/amd64 linux/arm64 darwin/arm64
 # Pulled from internal/version/version.go's default — the contract is
 # that bumping the source default and adding a changelog.md entry
 # happen in the same commit, so this is the canonical "what release am
@@ -156,12 +156,10 @@ release: ## stage cross-compiled release archives + notes into dist/ (no upload)
 	  -X $(PKG_VER).BuildDate=$$build_date"; \
 	for tgt in $(RELEASE_TARGETS); do \
 	  goos=$${tgt%/*}; goarch=$${tgt#*/}; \
-	  goarm=""; \
-	  if [ "$$goarch" = "arm" ]; then goarm=7; fi; \
 	  stage="$(DIST_DIR)/go-raumfeld-connect-$$version-$$goos-$$goarch"; \
 	  mkdir -p "$$stage"; \
-	  echo "==> $$goos/$$goarch$${goarm:+ (GOARM=$$goarm)} -> $$stage"; \
-	  GOOS=$$goos GOARCH=$$goarch GOARM=$$goarm $(GO) build -trimpath -ldflags="$$ldflags" \
+	  echo "==> $$goos/$$goarch -> $$stage"; \
+	  GOOS=$$goos GOARCH=$$goarch $(GO) build -trimpath -ldflags="$$ldflags" \
 	    -o "$$stage/raumfeld-connect" ./cmd/raumfeld-connect; \
 	  cp $(RELEASE_PAYLOAD) "$$stage/"; \
 	  ( cd $(DIST_DIR) && tar -czf "$$(basename $$stage).tar.gz" "$$(basename $$stage)" ); \

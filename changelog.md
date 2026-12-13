@@ -1,3 +1,17 @@
+# Version 0.2.2 (2026-12-13)
+
+## What's Changed
+
+### Changed
+
+- Go 1.27.5.
+
+### Removed
+
+- **The `linux/arm` (ARMv7) release archive and installer support.** The
+  release builds `linux/amd64`, `linux/arm64` and `darwin/arm64` only;
+  `script/install.sh` rejects an `armv7l` machine.
+
 # Version 0.2.1 (2026-10-15)
 
 ## What's Changed

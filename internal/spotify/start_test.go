@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -50,6 +51,9 @@ exec sleep 30
 
 func TestStartEndToEnd(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake librespot is a shell script")
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "librespot")
 	if err := os.WriteFile(bin, []byte(fakeLibrespot), 0o700); err != nil { //nolint:gosec // the fake must be executable

@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 SukramJ.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
+	"github.com/SukramJ/go-raumfeld-connect/internal/host"
+	"github.com/SukramJ/go-raumfeld-connect/internal/spotify"
+	"github.com/SukramJ/go-raumfeld-connect/internal/stream"
+	"github.com/SukramJ/go-raumfeld-connect/internal/upnp"
+)
+
+// receiver is one room's audio source with its session changes, AirPlay
+// or Spotify alike.
+type receiver struct {
+	kind   string // log prefix: "airplay" or "spotify"
+	room   string
+	source *stream.Live
+	events <-chan sessionEvent
+	wait   func() error
+}
+
+type sessionKind int
+
+const (
+	sessionActive sessionKind = iota
+	sessionInactive
+	sessionVolume
+)
+
+// sessionEvent is a session change; zoneVolume is set for sessionVolume.
+type sessionEvent struct {
+	kind       sessionKind
+	zoneVolume int
+}
+
+// bridgeConfig is what runBridges starts.
+type bridgeConfig struct {
+	airplayRooms []string
+	airplay      airplay.Config
+	spotifyRooms []string
+	spotify      spotify.Config
+	maxVolume    int
+}
+
+// runBridges runs one receiver per room and kind until SIGINT or SIGTERM;
+// the streams share one HTTP port under per-receiver paths. AirPlay
+// receivers take consecutive RTSP ports from bc.airplay.Port. Each room's
+// zone is taken over when its session becomes active and restored when it
+// ends, so a zone is left alone while nobody plays to it. Receivers whose
+// rooms share a zone share it: the first session plays, the others wait
+// until it is released.
+func runBridges(log *slog.Logger, bc bridgeConfig, o playOptions) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	bc.airplay.Hook = strconv.Quote(exe) + " -airplay-hook"
+	bc.spotify.Hook = exe
+	warnNativeSpotify(ctx, log, o.host, bc.spotifyRooms)
+
+	owners := newZoneOwners()
+	mux := http.NewServeMux()
+	defer serve(log, o.port, mux)()
+	var (
+		wg   sync.WaitGroup
+		errs []error
+		mu   sync.Mutex
+	)
+	run := func(rcv receiver, path string) {
+		l := log.With(slog.String("room", rcv.room), slog.String("via", rcv.kind))
+		ro := o
+		ro.room, ro.path = rcv.room, path
+		mux.Handle(path, stream.NewHandler(rcv.source, l))
+		wg.Go(func() {
+			if err := runBridge(ctx, l, rcv, ro, owners); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		})
+	}
+	failed := func(err error) error {
+		stop()
+		wg.Wait()
+		return errors.Join(append([]error{err}, errs...)...)
+	}
+	for i, room := range bc.airplayRooms {
+		c := bc.airplay
+		c.Name, c.Port = room, bc.airplay.Port+i
+		rcv, err := airplay.Start(ctx, c, log.With(slog.String("room", room)))
+		if err != nil {
+			return failed(err)
+		}
+		run(airplayReceiver(ctx, room, rcv, bc.maxVolume), fmt.Sprintf("/airplay/%d.wav", i))
+	}
+	for i, room := range bc.spotifyRooms {
+		c := bc.spotify
+		c.Name = room
+		rcv, err := spotify.Start(ctx, c, log.With(slog.String("room", room)))
+		if err != nil {
+			return failed(err)
+		}
+		run(spotifyReceiver(ctx, room, rcv, bc.maxVolume), fmt.Sprintf("/spotify/%d.wav", i))
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// airplayReceiver adapts an AirPlay receiver's hook events.
+func airplayReceiver(ctx context.Context, room string, rcv *airplay.Receiver, maxVolume int) receiver {
+	ch := make(chan sessionEvent)
+	go func() {
+		for {
+			var ev airplay.Event
+			select {
+			case <-ctx.Done():
+				return
+			case ev = <-rcv.Events:
+			}
+			var se sessionEvent
+			switch ev.Kind {
+			case airplay.Active:
+				se = sessionEvent{kind: sessionActive}
+			case airplay.Inactive:
+				se = sessionEvent{kind: sessionInactive}
+			case airplay.Volume:
+				se = sessionEvent{kind: sessionVolume, zoneVolume: airplay.ZoneVolume(ev.Volume, maxVolume)}
+			}
+			select {
+			case ch <- se:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return receiver{kind: "airplay", room: room, source: rcv.Source, events: ch, wait: rcv.Wait}
+}
+
+// spotifyReceiver adapts a Spotify receiver's session changes.
+func spotifyReceiver(ctx context.Context, room string, rcv *spotify.Receiver, maxVolume int) receiver {
+	ch := make(chan sessionEvent)
+	go func() {
+		for {
+			var ev spotify.Event
+			select {
+			case <-ctx.Done():
+				return
+			case ev = <-rcv.Events:
+			}
+			var se sessionEvent
+			switch ev.Kind {
+			case spotify.Active:
+				se = sessionEvent{kind: sessionActive}
+			case spotify.Inactive:
+				se = sessionEvent{kind: sessionInactive}
+			case spotify.Volume:
+				se = sessionEvent{kind: sessionVolume, zoneVolume: spotify.ZoneVolume(ev.Volume, maxVolume)}
+			}
+			select {
+			case ch <- se:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return receiver{kind: "spotify", room: room, source: rcv.Source, events: ch, wait: rcv.Wait}
+}
+
+// runBridge follows one receiver's session events until ctx ends or the
+// receiver's process exits.
+func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOptions, owners *zoneOwners) error {
+	exited := make(chan error, 1)
+	go func() { exited <- rcv.wait() }()
+	b := &bridge{log: log, kind: rcv.kind, o: o, volume: o.volume, owners: owners}
+	go logStats(ctx, log, rcv, b.playing.Load)
+
+	defer b.end(ctx, true)
+	for {
+		select {
+		case <-ctx.Done():
+			b.end(ctx, true)
+			return <-exited
+		case err := <-exited:
+			return err
+		case <-owners.released():
+			if b.active && b.t == nil {
+				b.takeOver(ctx) // a zone we wait for may be free now
+			}
+		case ev := <-rcv.events:
+			switch ev.kind {
+			case sessionActive:
+				b.active = true
+				b.takeOver(ctx)
+			case sessionInactive:
+				b.active = false
+				b.end(ctx, false)
+			case sessionVolume:
+				b.setVolume(ctx, ev.zoneVolume)
+			}
+		}
+	}
+}
+
+// bridge is the zone side of one receiver.
+type bridge struct {
+	log    *slog.Logger
+	kind   string // log prefix
+	o      playOptions
+	volume int // zone volume to apply, -1 = leave unchanged
+	owners *zoneOwners
+	active bool // the session is active
+
+	t       *target // nil while the zone is not ours
+	s       *saved
+	playing atomic.Bool // t != nil, for the stats goroutine
+}
+
+func (b *bridge) takeOver(ctx context.Context) {
+	if b.t != nil {
+		return
+	}
+	t, err := resolve(ctx, b.log, b.o)
+	if err != nil {
+		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
+		return
+	}
+	owner, ho, ok := b.owners.acquire(t.zone.UDN, b.o.room)
+	if !ok {
+		b.owners.wait(t.zone.UDN, b.o.room)
+		b.log.Info(b.kind+".zone_busy", slog.String("zone", t.zone.UDN), slog.String("owner", owner))
+		return
+	}
+	var s *saved
+	if ho != nil {
+		// Handed over by another room of this zone: keep the state saved
+		// before the first takeover, which is what restore must put back.
+		s = ho.s
+		b.log.Info(b.kind+".zone_handed_over", slog.String("zone", t.zone.UDN))
+	} else if s, err = t.save(ctx, b.log); err != nil {
+		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
+		b.owners.release(t.zone.UDN, b.o.room)
+		return
+	}
+	start := time.Now()
+	if err := t.start(ctx, b.log, b.volume); err != nil {
+		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
+		t.restore(ctx, b.log, s)
+		b.owners.release(t.zone.UDN, b.o.room)
+		return
+	}
+	b.t, b.s = t, s
+	b.playing.Store(true)
+	if state, err := t.watch(ctx, b.log, start, start.Add(5*time.Second)); err == nil && state != "PLAYING" {
+		b.log.Warn(b.kind+".not_playing", slog.String("state", state), slog.Duration("after", time.Since(start).Round(time.Second)))
+	}
+}
+
+// end gives the zone up when the session ends: to another room of the zone
+// whose session is active, else by restoring it. On shutdown the zone is
+// always restored, since the other bridges stop too.
+func (b *bridge) end(ctx context.Context, shutdown bool) {
+	for _, ho := range b.owners.unwait(b.o.room) {
+		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
+	}
+	if b.t == nil {
+		return
+	}
+	if shutdown || !b.owners.handOff(b.t.zone.UDN, b.o.room, &handoff{t: b.t, s: b.s}) {
+		b.t.restore(ctx, b.log, b.s)
+		b.owners.release(b.t.zone.UDN, b.o.room)
+	} else {
+		b.log.Info(b.kind+".zone_handed_off", slog.String("zone", b.t.zone.UDN))
+	}
+	b.t, b.s = nil, nil
+	b.playing.Store(false)
+}
+
+func (b *bridge) setVolume(ctx context.Context, v int) {
+	b.volume = v
+	if b.t == nil {
+		return
+	}
+	err := upnp.SetVolume(ctx, b.t.hc, b.t.zone.Rendering, v)
+	b.log.Info("play.volume", slog.Int("zone", v), slog.Any("err", err))
+}
+
+// logStats logs the stream counters at debug level every 10 s, and audio
+// dropped beyond the receiver's buffer at info level while the zone plays it
+// (an idle receiver drops by design): dropped audio is an audible gap, and how often it happens is not measured yet.
+func logStats(ctx context.Context, log *slog.Logger, rcv receiver, playing func() bool) {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	var last stream.LiveStats
+	bps := float64(rcv.source.Format().BytesPerSecond())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s := rcv.source.Stats()
+			if d := s.Dropped - last.Dropped; d > 0 && playing() {
+				log.Info(rcv.kind+".dropped", slog.Duration("audio", time.Duration(float64(d)/bps*float64(time.Second)).Round(time.Millisecond)),
+					slog.Duration("in_10s", time.Duration(float64(s.In-last.In)/bps*float64(time.Second)).Round(time.Millisecond)))
+			}
+			last = s
+			log.Debug(rcv.kind+".stats", slog.Int64("in", s.In), slog.Int64("out", s.Out),
+				slog.Int64("silence", s.Silence), slog.Int64("dropped", s.Dropped), slog.Int("peak", int(s.Peak)))
+		}
+	}
+}
+
+// warnNativeSpotify logs a warning for each room whose renderer the host
+// reports with spotifyConnect set: it has Spotify Connect of its own, and
+// the app then lists the room twice. The receiver starts anyway.
+func warnNativeSpotify(ctx context.Context, log *slog.Logger, addr string, rooms []string) {
+	if len(rooms) == 0 {
+		return
+	}
+	hc := &http.Client{Timeout: 5 * time.Second}
+	c, err := host.New("http://"+net.JoinHostPort(addr, strconv.Itoa(host.DefaultPort)), hc)
+	if err != nil {
+		log.Warn("spotify.native_check", slog.String("err", err.Error()))
+		return
+	}
+	zc, err := c.GetZones(ctx)
+	if err != nil {
+		log.Warn("spotify.native_check", slog.String("err", err.Error()))
+		return
+	}
+	for _, room := range nativeSpotifyRooms(zc, rooms) {
+		log.Warn("spotify.native", slog.String("room", room), slog.String("hint", "the room has Spotify Connect of its own"))
+	}
+}
+
+// nativeSpotifyRooms returns those of rooms with a renderer whose
+// spotifyConnect attribute is set.
+func nativeSpotifyRooms(zc *host.ZoneConfig, rooms []string) []string {
+	all := zc.UnassignedRooms
+	for _, z := range zc.Zones {
+		all = append(all, z.Rooms...)
+	}
+	var native []string
+	for _, name := range rooms {
+		for _, r := range all {
+			if r.Name == name && slices.ContainsFunc(r.Renderers, func(rd host.Renderer) bool { return rd.SpotifyConnect != "" }) {
+				native = append(native, name)
+				break
+			}
+		}
+	}
+	return native
+}

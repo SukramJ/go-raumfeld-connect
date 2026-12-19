@@ -1,3 +1,23 @@
+# Unreleased
+
+## What's Changed
+
+### Added
+
+- **Spotify Connect for rooms without it** (`--spotify <room,…>`): one
+  librespot 0.8.0 instance per room, named after the room, streams to the
+  room's zone the way `--airplay` does — the zone is taken over when audio
+  starts and restored `--spotify-idle` (10 s) after a pause, stop or
+  disconnect. librespot's stdout is read at playback pace (read
+  unthrottled, it ran through tracks far faster than real time). The app's
+  volume sets the zone volume (`--max-volume`), and librespot's linear
+  software volume is undone so the zone gets full scale. A room whose
+  renderer the host reports with Spotify Connect of its own is warned
+  about in the log and offered anyway. `--airplay` and `--spotify` run in
+  one process and share the stream port and the zones.
+- `script/install.sh` builds librespot from its `v0.8.0` tag with Debian's
+  Rust toolchain and asks for the Spotify rooms.
+
 # Version 0.2.2 (2026-12-13)
 
 ## What's Changed

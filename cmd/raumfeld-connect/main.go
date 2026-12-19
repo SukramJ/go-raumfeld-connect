@@ -12,6 +12,8 @@
 // With --airplay it runs shairport-sync as an AirPlay 2 receiver named
 // after the room until interrupted: while an AirPlay session is active it
 // streams to the room's zone, and restores the zone when the session ends.
+// --spotify does the same with librespot as a Spotify Connect device; both
+// can run together.
 package main
 
 import (
@@ -28,6 +30,7 @@ import (
 
 	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
 	"github.com/SukramJ/go-raumfeld-connect/internal/host"
+	"github.com/SukramJ/go-raumfeld-connect/internal/spotify"
 	"github.com/SukramJ/go-raumfeld-connect/internal/upnp"
 	"github.com/SukramJ/go-raumfeld-connect/internal/version"
 )
@@ -43,8 +46,13 @@ func main() {
 	airplayRoom := flag.String("airplay", "", "with --host: comma-separated rooms; receive AirPlay 2 for each room's zone until interrupted")
 	shairport := flag.String("shairport-sync", "shairport-sync", "shairport-sync binary (built with --with-airplay-2 --with-stdout)")
 	airplayPort := flag.Int("airplay-port", 7000, "RTSP port of the first AirPlay receiver; further rooms count up")
-	maxVolume := flag.Int("max-volume", 100, "zone volume at full AirPlay volume, 0..100")
+	maxVolume := flag.Int("max-volume", 100, "zone volume at full AirPlay or Spotify volume, 0..100")
 	hookSock := flag.String("airplay-hook", "", "internal: called by shairport-sync to pass a session event to this socket")
+	spotifyRoom := flag.String("spotify", "", "with --host: comma-separated rooms; offer each as a Spotify Connect device (librespot) until interrupted")
+	librespot := flag.String("librespot", "librespot", "librespot binary")
+	spotifyIdle := flag.Duration("spotify-idle", 10*time.Second, "how long after Spotify pauses or stops the zone is kept before it is restored")
+	spotifyBuffer := flag.Duration("spotify-buffer", 500*time.Millisecond, "audio held at most between librespot and the zone")
+	spotifyHook := flag.String("spotify-hook", "", "internal: run by librespot's --onevent to pass a player event to this socket")
 	activeTimeout := flag.Duration("airplay-idle", 10*time.Second, "how long after AirPlay stops the zone is kept before it is restored")
 	debug := flag.Bool("debug", false, "log at debug level, including shairport-sync's own log")
 	airplayBuffer := flag.Duration("airplay-buffer", 500*time.Millisecond, "audio held at most between shairport-sync and the zone")
@@ -56,6 +64,16 @@ func main() {
 		cancel()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "airplay volume hook:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *spotifyHook != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := spotify.SendEvent(ctx, *spotifyHook, os.Getenv)
+		cancel()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "spotify event hook:", err)
 			os.Exit(1)
 		}
 		return
@@ -78,18 +96,26 @@ func main() {
 		return
 	}
 	var err error
-	if *room != "" && *airplayRoom != "" {
-		logger.Error("raumfeld-connect.flags", slog.String("err", "--play-tone and --airplay exclude each other"))
+	if *room != "" && (*airplayRoom != "" || *spotifyRoom != "") {
+		logger.Error("raumfeld-connect.flags", slog.String("err", "--play-tone excludes --airplay and --spotify"))
 		os.Exit(2)
 	}
 	switch {
-	case *airplayRoom != "":
-		err = runAirPlay(logger, splitRooms(*airplayRoom), airplay.Config{
-			Bin: *shairport, Port: *airplayPort, Buffer: *airplayBuffer,
-			ActiveTimeout: *activeTimeout,
+	case *airplayRoom != "" || *spotifyRoom != "":
+		err = runBridges(logger, bridgeConfig{
+			airplayRooms: splitRooms(*airplayRoom),
+			airplay: airplay.Config{
+				Bin: *shairport, Port: *airplayPort, Buffer: *airplayBuffer,
+				ActiveTimeout: *activeTimeout,
+			},
+			spotifyRooms: splitRooms(*spotifyRoom),
+			spotify: spotify.Config{
+				Bin: *librespot, Buffer: *spotifyBuffer, ActiveTimeout: *spotifyIdle,
+			},
+			maxVolume: *maxVolume,
 		}, playOptions{
 			host: *hostAddr, port: *port, advertise: *advertise, volume: *volume, formZone: true,
-		}, *maxVolume)
+		})
 	case *room != "":
 		ctx, cancel := context.WithTimeout(context.Background(), *toneFor+30*time.Second)
 		err = playTone(ctx, logger, playOptions{

@@ -27,14 +27,15 @@ stage.
 
 ```
 doc.go                 module doc; license_header_test.go guards the licence header
-cmd/raumfeld-connect/  entry point; --host prints zones/renderer state; --play-tone <room> streams a test tone, --airplay <room,…> bridges AirPlay 2 per room (zone formed if needed); both restore the zone
+cmd/raumfeld-connect/  entry point; --host prints zones/renderer state; --play-tone <room> streams a test tone, --airplay <room,…> bridges AirPlay 2 per room (zone formed if needed), --spotify <room,…> Spotify Connect via librespot, together or alone; all restore the zone
 internal/airplay/      shairport-sync subprocess (stdout PCM) and its volume hook
+internal/spotify/      librespot subprocess (pipe PCM, paced), its --onevent hook and the softvol undo
 internal/host/         Raumfeld host HTTP API client (session handling, getZones, listDevices)
 internal/upnp/         UPnP device description + SOAP client, measured read and write wrappers
-internal/stream/       live PCM-as-WAV HTTP handler (one client at a time), a paced test-tone Source and Live (paced, gap-filling)
+internal/stream/       live PCM-as-WAV HTTP handler (one client at a time), a paced test-tone Source, Live (paced, gap-filling) and Paced (reads a producer at playback pace)
 internal/zone/         room name → zone renderer (getZones + listDevices + description)
 internal/version/      build-info package (Version/Commit/BuildDate, set via ldflags)
-script/                extract-release-notes.sh; install.sh (Debian/LXC: builds nqptp + shairport-sync, installs the service)
+script/                extract-release-notes.sh; install.sh (Debian/LXC: builds nqptp + shairport-sync + librespot, installs the service)
 notes/handover.md      state, decisions, open items and next steps (handover of 2026-10-15)
 .github/workflows/     ci.yml (lint/test/build/audit), codeql.yml, release-on-tag.yml, dependabot-auto-merge.yml
 ```
@@ -360,6 +361,35 @@ device before code depends on it.
   survives a reboot of the unprivileged LXC. On the dev host (same
   /64 as the iPhone) it worked with IPv6 on — cause of the difference not
   verified.
+- **librespot 0.8.0 pipe backend** (measured 2026-12-19, macOS Homebrew
+  build, iPhone app as client; `captures/librespot_probe_2026-12-19`, `…b`):
+  `-B pipe` logs "Using StdoutSink (pipe) with format: S16" and writes
+  176.4 B per ms of track time (rate × channels not logged separately).
+  librespot does **not pace**: read as fast as possible it delivered up to
+  263× real time — 6153 s of audio (28 tracks ended) in 75 s — and then hit "error audio key"
+  and `unavailable` tracks; read at 176400 B/s the position kept wall time
+  (+59.4 s in 59.0 s), no key errors. Paused: nothing is written. stdout
+  stayed open across the disconnect of a session that had not played (EOF
+  after a disconnect while playing, on SIGTERM or a closed pipe not
+  measured). Unpaced, a run ended in a `loading`/`unavailable` loop after
+  `playing`, with no bytes and no pause or stop event.
+- **librespot `--onevent`** (same runs; env, one call per event, calls can
+  overlap — merged log lines): `session_connected` first; audio followed
+  0.3 s later, 15.2 s later (session arrived `paused`) or never; with `-Q`, `sink`
+  `SINK_STATUS=running` coincides with the first bytes and `closed` comes
+  on every pause, at the end of the queue and on disconnect; pause `sink closed` + `paused`, resume `sink running` +
+  `playing` (either order); skip `play_request_id_changed`, `loading`,
+  `track_changed`, `playing` without a sink event; queue end
+  `end_of_track`, `stopped`; disconnect `session_disconnected`, `stopped`.
+  `VOLUME` (0..65535) only on `volume_changed`, the third event of a
+  session (32767 by default, 65535 with `-R 100`); `POSITION_MS` only on
+  `playing`/`paused`, `DURATION_MS` only on `track_changed`.
+- **librespot volume**: the software volume scales the samples linearly,
+  also with `-E fixed` — peak = 32768·V/65535 + ~1 LSB for five volumes;
+  `-E log -e 0` logs "using linear mapping instead"; held there were only
+  65535 (peak 32768) and 0 (peak 1), consistent with linear.
+  At V = 0 the output still runs with peak 1 (dither "tpdf" is logged).
+  F32 output is not measured.
 - **Vendor devices**: `RaumfeldDevice:1` (SetupService: info, network,
   firmware update), `ConfigDevice:1` (ConfigService: preferences), and a
   `MediaServer:1` with an extended ContentDirectory (queues, station

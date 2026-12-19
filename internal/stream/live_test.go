@@ -104,3 +104,33 @@ func TestLiveStats(t *testing.T) {
 		t.Fatalf("stats = %+v", s)
 	}
 }
+
+func TestPacedHoldsPlaybackPace(t *testing.T) {
+	t.Parallel()
+	src := bytes.NewReader(make([]byte, 5*tenth))
+	p := NewPaced(src, CD)
+	start := time.Now()
+	buf := make([]byte, 64*1024)
+	var total int
+	for {
+		n, err := p.Read(buf)
+		if n > tenth {
+			t.Fatalf("read %d bytes, want at most %d per read", n, tenth)
+		}
+		total += n
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if total != 5*tenth {
+		t.Fatalf("read %d bytes, want %d", total, 5*tenth)
+	}
+	// Five tenths are due after 400 ms at the earliest: the first read is
+	// immediate, each further one waits for the previous to be played.
+	if el := time.Since(start); el < 400*time.Millisecond {
+		t.Errorf("read 500 ms of audio in %v, want ≥ 400 ms", el)
+	}
+}

@@ -7,8 +7,8 @@ cloud dependency.
 
 > **Status: early development.** AirPlay 2 to Raumfeld zones works
 > (`--airplay`, tested with One S and Cinebar Lux). Spotify Connect for
-> rooms without it of their own (`--spotify`, via librespot) is new and not
-> yet tested against a zone; Matter is not started yet.
+> rooms the Spotify app does not offer itself (`--spotify`, via librespot)
+> works, tested with a One S; Matter is not started yet.
 
 ## Goals
 
@@ -43,7 +43,7 @@ Pin a specific version:
 curl -sSfL https://raw.githubusercontent.com/SukramJ/go-raumfeld-connect/main/script/install.sh | sudo bash -s -- 0.2.0
 ```
 
-No release is published yet; until then install a binary built with
+Install a binary built with
 `make build` (for a container: `pct push <id> bin/raumfeld-connect /root/raumfeld-connect`):
 
 ```bash
@@ -52,7 +52,8 @@ curl -sSfL https://raw.githubusercontent.com/SukramJ/go-raumfeld-connect/main/sc
 
 The wizard prompts read from `/dev/tty`, so they work over the
 `curl | bash` pipe. An existing `/etc/go-raumfeld-connect/raumfeld-connect.env`
-is never touched. Supports `linux/amd64` and `linux/arm64`.
+is never touched; to add Spotify after an update, put
+`RAUMFELD_SPOTIFY_ROOMS=<room,…>` into it and restart the service. Supports `linux/amd64` and `linux/arm64`.
 
 Network: the machine needs a fixed LAN address. The Raumfeld host fetches
 the audio from it on TCP 59317, AirPlay senders reach it on TCP 7000 and

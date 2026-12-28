@@ -1,4 +1,4 @@
-# Unreleased
+# Version 0.3.0 (2026-12-28)
 
 ## What's Changed
 
@@ -16,21 +16,24 @@
   about in the log and offered anyway. `--airplay` and `--spotify` run in
   one process and share the stream port and the zones.
 - `script/install.sh` builds librespot from its `v0.8.0` tag with Debian's
-  Rust toolchain and asks for the Spotify rooms.
+  Rust toolchain and asks for the Spotify rooms. An existing config is left
+  untouched: to use Spotify after an update, add
+  `RAUMFELD_SPOTIFY_ROOMS=<room,…>` to
+  `/etc/go-raumfeld-connect/raumfeld-connect.env` and restart the service.
 
 ### Changed
 
 - **Pausing in Spotify pauses the zone.** The zone played out its buffer
-  first; now it gets `Pause`, and `Play` when the app resumes. What
-  the zone had buffered is probably skipped on resume.
+  first; now it gets `Pause`, and `Play` when the app resumes. What the
+  zone had buffered is probably skipped on resume.
 - Volume changes and pauses right after the start take effect once the
   zone plays; the bridge watched the zone for 5 s before it handled them.
 
 ### Fixed
 
 - **The bridge retries when the zone ignores `Play` because of standby.**
-  The room stayed silent before. The zone answers 200 but reports "Please turn on a device.";
-  the bridge now checks the transport after `Play` and repeats
+  The room stayed silent before. The zone answers 200 but reports "Please
+  turn on a device."; the bridge now checks the transport after `Play` and repeats
   `LeaveStandby` and `Play` for up to 15 s, instead of relying on the
   host's `powerState`. Applies to AirPlay, Spotify and the test tone.
 

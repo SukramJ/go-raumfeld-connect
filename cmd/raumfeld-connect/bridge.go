@@ -269,7 +269,7 @@ func (b *bridge) takeOver(ctx context.Context) {
 	}
 	b.t, b.s = t, s
 	b.playing.Store(true)
-	if state, err := t.watch(ctx, b.log, start, start.Add(5*time.Second)); err == nil && state != "PLAYING" {
+	if state, err := t.watch(ctx, b.log, start, time.Now().Add(5*time.Second)); err == nil && state != "PLAYING" {
 		b.log.Warn(b.kind+".not_playing", slog.String("state", state), slog.Duration("after", time.Since(start).Round(time.Second)))
 	}
 }

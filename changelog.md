@@ -18,6 +18,14 @@
 - `script/install.sh` builds librespot from its `v0.8.0` tag with Debian's
   Rust toolchain and asks for the Spotify rooms.
 
+### Fixed
+
+- **The bridge retries when the zone ignores `Play` because of standby.**
+  The room stayed silent before. The zone answers 200 but reports "Please turn on a device.";
+  the bridge now checks the transport after `Play` and repeats
+  `LeaveStandby` and `Play` for up to 15 s, instead of relying on the
+  host's `powerState`. Applies to AirPlay, Spotify and the test tone.
+
 # Version 0.2.2 (2026-12-13)
 
 ## What's Changed

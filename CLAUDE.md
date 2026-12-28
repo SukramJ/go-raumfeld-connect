@@ -350,6 +350,14 @@ device before code depends on it.
   after `LeaveStandby`; `Play` after that works. `EnterManualStandby`
   (`InstanceID`, `Room` = room UDN) answers 200 and restores
   `MANUAL_STANDBY`. `AUTOMATIC_STANDBY` wakes on `Play` alone.
+  `ACTIVE` is not sufficient (2026-12-19): on one One S a `Play` ~0.3 s
+  after `ACTIVE` still ended in "Please turn on a device."; in another
+  room `powerState` read empty and 60 s of repeated `Play` alone stayed
+  there. `LeaveStandby`, 1 s, `Play` recovered from that status in both
+  of two forced runs (2026-12-28: `Play` in `MANUAL_STANDBY` without
+  waking first; `PLAYING` 2.0–2.4 s after the first `Play`). Recovery from
+  the two 2026-12-19 cases is not measured: the room that refused after
+  `ACTIVE` was not retried, and `powerState` did not read empty again.
 - **Zone UDNs change**: re-forming a room's zone in the app gave it a new
   zone UDN; resolve the zone per use, never cache it.
 - **AirPlay 2 and IPv6** (measured 2026-10-15, Debian 13 LXC in another

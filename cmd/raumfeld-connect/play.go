@@ -40,6 +40,8 @@ type target struct {
 	// own, nil if it already had one.
 	formed *host.Room
 	url    string
+	// woken is set when play had to wake the room, whatever powerState said.
+	woken bool
 }
 
 // resolve looks up the room's zone now; zone membership can change while
@@ -143,7 +145,11 @@ func (t *target) restore(ctx context.Context, log *slog.Logger, s *saved) {
 		upnp.Stop(rctx, t.hc, t.zone.Transport),
 		upnp.SetVolume(rctx, t.hc, t.zone.Rendering, s.volume),
 	}
-	switch s.power {
+	power := s.power
+	if power == "" && t.woken {
+		power = "MANUAL_STANDBY" // unknown, but the room was not awake
+	}
+	switch power {
 	case "AUTOMATIC_STANDBY":
 		errs = append(errs, upnp.EnterAutomaticStandby(rctx, t.hc, t.zone.Transport, t.zone.Room.UDN))
 	case "MANUAL_STANDBY":
@@ -158,7 +164,7 @@ func (t *target) restore(ctx context.Context, log *slog.Logger, s *saved) {
 }
 
 // start points the zone at our stream, at volume unless it is negative.
-// A room in manual standby is woken first and must reach ACTIVE before
+// A room in manual standby is woken first and should reach ACTIVE before
 // Play: Play alone, or right after LeaveStandby, leaves the transport
 // STOPPED; ACTIVE came ~0.9 s after LeaveStandby (measured 2026-10-15).
 // Automatic standby wakes on Play.
@@ -176,15 +182,84 @@ func (t *target) start(ctx context.Context, log *slog.Logger, volume int) error 
 	if err := upnp.SetAVTransportURI(ctx, t.hc, t.zone.Transport, t.url, ""); err != nil {
 		return err
 	}
-	if err := upnp.Play(ctx, t.hc, t.zone.Transport); err != nil {
+	if err := t.play(ctx, log); err != nil {
 		return err
 	}
 	log.Info("play.started", slog.String("room", t.zone.Room.Name), slog.String("url", t.url))
 	return nil
 }
 
+// statusStandby is the transport status after a Play the zone renderer did
+// not act on; seen with powerState MANUAL_STANDBY, ACTIVE and empty.
+const statusStandby = "Please turn on a device."
+
+const (
+	playTimeout = 15 * time.Second // for play to get past statusStandby
+	playPoll    = 250 * time.Millisecond
+	// wakeDelay lies between LeaveStandby and the next Play.
+	wakeDelay = time.Second
+)
+
+// play sends Play and waits until the transport is PLAYING. While it is
+// STOPPED with statusStandby, it repeats LeaveStandby and Play. powerState
+// cannot replace this check: on 2026-12-19 a Play ~0.3 s after getZones
+// showed ACTIVE ended in statusStandby, and so did one for a room whose
+// powerState was empty; there, 60 s of repeated Play alone did not help.
+// A transport in any other state after playTimeout is not an error here.
+func (t *target) play(ctx context.Context, log *slog.Logger) error {
+	if err := upnp.Play(ctx, t.hc, t.zone.Transport); err != nil {
+		return err
+	}
+	start := time.Now()
+	for tries := 0; ; {
+		if err := sleep(ctx, playPoll); err != nil {
+			return err
+		}
+		ti, err := upnp.GetTransportInfo(ctx, t.hc, t.zone.Transport)
+		if err != nil {
+			return err
+		}
+		refused := ti.State == "STOPPED" && ti.Status == statusStandby
+		switch {
+		case ti.State == "PLAYING":
+			if tries > 0 {
+				log.Info("play.woken", slog.Int("tries", tries), slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
+			}
+			return nil
+		case time.Since(start) > playTimeout:
+			if refused {
+				return fmt.Errorf("room %q still in standby after %d wake attempts: %s", t.zone.Room.Name, tries, ti.Status)
+			}
+			return nil
+		case !refused:
+			continue
+		}
+		tries++
+		t.woken = true
+		log.Info("play.standby", slog.Int("try", tries), slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
+		if err := upnp.LeaveStandby(ctx, t.hc, t.zone.Transport, t.zone.Room.UDN); err != nil {
+			return err
+		}
+		if err := sleep(ctx, wakeDelay); err != nil {
+			return err
+		}
+		if err := upnp.Play(ctx, t.hc, t.zone.Transport); err != nil {
+			return err
+		}
+	}
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
 // wake leaves manual standby and waits until getZones reports the room
-// ACTIVE.
+// ACTIVE, 5 s at most; play deals with a room that is not awake then.
 func (t *target) wake(ctx context.Context, log *slog.Logger) error {
 	start := time.Now()
 	if err := upnp.LeaveStandby(ctx, t.hc, t.zone.Transport, t.zone.Room.UDN); err != nil {
@@ -209,7 +284,8 @@ func (t *target) wake(ctx context.Context, log *slog.Logger) error {
 			}
 		}
 	}
-	return fmt.Errorf("room %q not ACTIVE 5 s after LeaveStandby", t.zone.Room.Name)
+	log.Warn("play.not_awake", slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
+	return nil
 }
 
 // watch logs transport state changes until deadline and returns the last

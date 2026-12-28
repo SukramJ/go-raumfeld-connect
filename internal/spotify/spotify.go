@@ -297,13 +297,13 @@ func acceptEvents(ctx context.Context, ln net.Listener, raw chan<- rawEvent, log
 	}
 }
 
-// drainTime is more than the audio a pipe holds when librespot pauses: 64
-// KiB are 0.37 s.
+// drainTime is meant to exceed the audio left in the pipe when librespot
+// pauses: 64 KiB, Linux's default pipe size, are 0.37 s.
 const drainTime = time.Second
 
 // session turns hook calls into session changes: Active when audio runs,
 // Inactive once it has not run for timeout. A pause, a disconnect and the
-// end of the queue all look alike here; the zone is kept through short
+// end of the queue all start that timer; the zone is kept through short
 // pauses. An active session that has written no audio for timeout ends
 // too: unpaced, a run ended in a loop of unplayable tracks after "playing"
 // with no bytes and no pause or stop event (2026-12-19). Volumes also set

@@ -285,9 +285,7 @@ func (b *bridge) takeOver(ctx context.Context) {
 // whose session is active, else by restoring it. On shutdown the zone is
 // always restored, since the other bridges stop too.
 func (b *bridge) end(ctx context.Context, shutdown bool) {
-	for _, ho := range b.owners.unwait(b.o.room) {
-		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
-	}
+	b.stopWaiting(ctx)
 	if b.t == nil {
 		return
 	}
@@ -301,12 +299,19 @@ func (b *bridge) end(ctx context.Context, shutdown bool) {
 	b.playing.Store(false)
 }
 
+// stopWaiting withdraws from the zones we wait for.
+func (b *bridge) stopWaiting(ctx context.Context) {
+	for _, ho := range b.owners.unwait(b.o.room) {
+		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
+	}
+}
+
 // pause pauses the zone. Leaving it to play the silence that follows would
-// let it play out what it has buffered first. That audio is lost: resume
-// continues where the sender is.
+// let it play out what it has buffered first.
 func (b *bridge) pause(ctx context.Context) {
 	b.paused = true
 	if b.t == nil {
+		b.stopWaiting(ctx) // resume asks for the zone again
 		return
 	}
 	err := upnp.Pause(ctx, b.t.hc, b.t.zone.Transport)
@@ -314,7 +319,8 @@ func (b *bridge) pause(ctx context.Context) {
 }
 
 // resume plays the zone again, or takes it over if the session was paused
-// before it got the zone.
+// before it got the zone. A zone that does not play again is given up and
+// taken over anew.
 func (b *bridge) resume(ctx context.Context) {
 	b.paused = false
 	if b.t == nil {
@@ -323,7 +329,15 @@ func (b *bridge) resume(ctx context.Context) {
 	}
 	start := time.Now()
 	err := b.t.play(ctx, b.log)
-	b.log.Info(b.kind+".resumed", slog.Duration("after", time.Since(start).Round(10*time.Millisecond)), slog.Any("err", err))
+	if err != nil {
+		if ctx.Err() == nil {
+			b.log.Error(b.kind+".resume", slog.String("err", err.Error()))
+			b.end(ctx, false)
+			b.takeOver(ctx)
+		}
+		return
+	}
+	b.log.Info(b.kind+".resumed", slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
 }
 
 func (b *bridge) setVolume(ctx context.Context, v int) {

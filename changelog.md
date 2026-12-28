@@ -21,10 +21,10 @@
 ### Changed
 
 - **Pausing in Spotify pauses the zone.** The zone played out its buffer
-  first; now it gets `Pause`, and `Play` when the app resumes. The second
-  or two still in the buffer is skipped on resume.
-- Volume changes and pauses right after the start take effect at once; the
-  bridge watched the zone for 5 s before it handled them.
+  first; now it gets `Pause`, and `Play` when the app resumes. What
+  the zone had buffered is probably skipped on resume.
+- Volume changes and pauses right after the start take effect once the
+  zone plays; the bridge watched the zone for 5 s before it handled them.
 
 ### Fixed
 

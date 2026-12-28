@@ -291,8 +291,8 @@ device before code depends on it.
   `RelTime` in its SCPD and answers `NOT_IMPLEMENTED` for both.
   `GetMediaInfo` exists only on the zone renderer.
 - **SOAP faults** arrive as HTTP 500 with `s:Fault` / `UPnPError`
-  (unknown action: `401 Invalid Action`). `CurrentMute` measured as `0`
-  only.
+  (unknown action: `401 Invalid Action`). `CurrentMute` reads `0` and,
+  after `SetMute`, `1`.
 - **Write actions on the zone renderer** (measured 2026-10-15, zone with one
   One S): `SetVolume`, `SetAVTransportURI`, `Play`, `Stop` answer 200 and
   take effect. Empty `CurrentURIMetaData` is accepted; the renderer then
@@ -362,8 +362,9 @@ device before code depends on it.
   One S, paced tone): `Pause` answers 200 and `GetTransportInfo` shows
   `PAUSED_PLAYBACK` after 0.25–0.32 s; `Play` resumes to `PLAYING` in
   ~0.8 s and the host drops the old stream connection and fetches the URI
-  again, so audio already sent but not yet played is skipped. Without
-  `Pause`, `STOPPED` came 0.8–1.8 s after the stream's end. `SetMute`
+  again; audio fetched but not yet played is presumably skipped (amount
+  not measured). Restore from `PAUSED_PLAYBACK` works. A stream the server
+  ends reached `STOPPED` 0.8–1.8 s after its last byte. `SetMute`
   also answers 200; `GetMute` ~30 ms later still read the old value.
 - **Zone UDNs change**: re-forming a room's zone in the app gave it a new
   zone UDN; resolve the zone per use, never cache it.

@@ -27,6 +27,7 @@ type fakeTransport struct {
 	state   string
 	status  string
 	actions []string // without GetTransportInfo
+	noPlay  bool     // answer Play with 500
 }
 
 func (f *fakeTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +43,10 @@ func (f *fakeTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "LeaveStandby":
 		f.asleep--
 	case "Play":
+		if f.noPlay {
+			http.Error(w, "", http.StatusInternalServerError)
+			return
+		}
 		f.state, f.status = "PLAYING", "OK"
 		if f.asleep > 0 {
 			f.state, f.status = "STOPPED", statusStandby
@@ -105,5 +110,29 @@ func TestBridgePauseResume(t *testing.T) {
 	b.resume(t.Context())
 	if want := []string{"Pause", "Play"}; b.paused || !slices.Equal(f.actions, want) {
 		t.Errorf("paused = %v, actions = %q, want %q", b.paused, f.actions, want)
+	}
+}
+
+func TestBridgeGivesUpZoneThatDoesNotResume(t *testing.T) {
+	t.Parallel()
+	f := &fakeTransport{state: "PAUSED_PLAYBACK", status: "OK", noPlay: true}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	svc := func(typ string) upnp.Service { return upnp.Service{Type: typ, ControlURL: srv.URL} }
+	b := &bridge{
+		log: slog.New(slog.DiscardHandler), kind: "spotify", active: true, paused: true, owners: newZoneOwners(),
+		o: playOptions{host: "invalid.invalid", room: "A"}, // the new takeover fails here
+		s: &saved{},
+		t: &target{hc: srv.Client(), zone: &zone.Zone{
+			UDN: "z", Transport: svc(upnp.ServiceAVTransport), Rendering: svc(upnp.ServiceRenderingControl),
+		}},
+	}
+	b.owners.acquire("z", "A")
+	b.resume(t.Context())
+	if _, _, ok := b.owners.acquire("z", "B"); b.t != nil || !ok {
+		t.Errorf("zone kept after a failed resume (t = %v, free = %v)", b.t, ok)
+	}
+	if want := []string{"SetAVTransportURI", "Stop", "SetVolume"}; !slices.Equal(f.actions, want) {
+		t.Errorf("actions = %q, want %q (restore)", f.actions, want)
 	}
 }

@@ -13,7 +13,8 @@
 // after the room until interrupted: while an AirPlay session is active it
 // streams to the room's zone, and restores the zone when the session ends.
 // --spotify does the same with librespot as a Spotify Connect device; both
-// can run together.
+// can run together. --spotify-announce makes speakers with Spotify Connect
+// of their own visible side by side when they share one mDNS name.
 package main
 
 import (
@@ -54,6 +55,8 @@ func main() {
 	spotifyBuffer := flag.Duration("spotify-buffer", 500*time.Millisecond, "audio held at most between librespot and the zone")
 	spotifyHook := flag.String("spotify-hook", "", "internal: run by librespot's --onevent to pass a player event to this socket")
 	activeTimeout := flag.Duration("airplay-idle", 10*time.Second, "how long after AirPlay stops the zone is kept before it is restored")
+	announceSpotify := flag.Bool("spotify-announce", false, "with --host: give speakers whose own Spotify Connect shares one mDNS name a name each, until interrupted")
+	avahiPublish := flag.String("avahi-publish", "avahi-publish", "avahi-publish binary (package avahi-utils)")
 	debug := flag.Bool("debug", false, "log at debug level, including shairport-sync's own log")
 	airplayBuffer := flag.Duration("airplay-buffer", 500*time.Millisecond, "audio held at most between shairport-sync and the zone")
 	flag.Parse()
@@ -96,12 +99,13 @@ func main() {
 		return
 	}
 	var err error
-	if *room != "" && (*airplayRoom != "" || *spotifyRoom != "") {
-		logger.Error("raumfeld-connect.flags", slog.String("err", "--play-tone excludes --airplay and --spotify"))
+	bridging := *airplayRoom != "" || *spotifyRoom != "" || *announceSpotify
+	if *room != "" && bridging {
+		logger.Error("raumfeld-connect.flags", slog.String("err", "--play-tone excludes --airplay, --spotify and --spotify-announce"))
 		os.Exit(2)
 	}
 	switch {
-	case *airplayRoom != "" || *spotifyRoom != "":
+	case bridging:
 		err = runBridges(logger, bridgeConfig{
 			airplayRooms: splitRooms(*airplayRoom),
 			airplay: airplay.Config{
@@ -113,6 +117,8 @@ func main() {
 				Bin: *librespot, Buffer: *spotifyBuffer, ActiveTimeout: *spotifyIdle,
 			},
 			maxVolume: *maxVolume,
+			announce:  *announceSpotify,
+			avahi:     *avahiPublish,
 		}, playOptions{
 			host: *hostAddr, port: *port, advertise: *advertise, volume: *volume, formZone: true,
 		})

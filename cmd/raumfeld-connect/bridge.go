@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
+	"github.com/SukramJ/go-raumfeld-connect/internal/announce"
 	"github.com/SukramJ/go-raumfeld-connect/internal/host"
 	"github.com/SukramJ/go-raumfeld-connect/internal/spotify"
 	"github.com/SukramJ/go-raumfeld-connect/internal/stream"
@@ -59,6 +62,8 @@ type bridgeConfig struct {
 	spotifyRooms []string
 	spotify      spotify.Config
 	maxVolume    int
+	announce     bool   // run the announcer of package announce
+	avahi        string // avahi-publish binary
 }
 
 // runBridges runs one receiver per room and kind until SIGINT or SIGTERM;
@@ -104,6 +109,14 @@ func runBridges(log *slog.Logger, bc bridgeConfig, o playOptions) error {
 		stop()
 		wg.Wait()
 		return errors.Join(append([]error{err}, errs...)...)
+	}
+	if bc.announce {
+		defer startAnnouncer(ctx, len(bc.airplayRooms)+len(bc.spotifyRooms) > 0, func(ctx context.Context) {
+			announce.Run(ctx, announce.Config{
+				Bin: bc.avahi, Interval: announceInterval,
+				Speakers: func(ctx context.Context) ([]netip.Addr, error) { return speakerAddrs(ctx, o.host) },
+			}, log)
+		})()
 	}
 	for i, room := range bc.airplayRooms {
 		c := bc.airplay
@@ -372,6 +385,59 @@ func logStats(ctx context.Context, log *slog.Logger, rcv receiver, playing func(
 				slog.Int64("silence", s.Silence), slog.Int64("dropped", s.Dropped), slog.Int("peak", int(s.Peak)))
 		}
 	}
+}
+
+// startAnnouncer runs the announcer next to the receivers and returns the
+// function to call once those have ended. With receivers it then stops the
+// announcer, so that a process whose receivers all failed exits and is
+// restarted by its supervisor; without any it waits for ctx.
+func startAnnouncer(ctx context.Context, receivers bool, run func(context.Context)) (finish func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run(ctx)
+	}()
+	return func() {
+		if receivers {
+			cancel()
+		}
+		<-done
+		cancel()
+	}
+}
+
+// announceInterval is the time between two mDNS queries of the announcer.
+const announceInterval = 30 * time.Second
+
+// speakerAddrs reads the addresses of all devices the host lists.
+func speakerAddrs(ctx context.Context, addr string) ([]netip.Addr, error) {
+	hc := &http.Client{Timeout: 5 * time.Second}
+	c, err := host.New("http://"+net.JoinHostPort(addr, strconv.Itoa(host.DefaultPort)), hc)
+	if err != nil {
+		return nil, err
+	}
+	dl, err := c.ListDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return deviceAddrs(dl), nil
+}
+
+// deviceAddrs returns the distinct IPv4 addresses in the location URLs.
+func deviceAddrs(dl *host.DeviceList) []netip.Addr {
+	var addrs []netip.Addr
+	for _, d := range dl.Devices {
+		u, err := url.Parse(d.Location)
+		if err != nil {
+			continue
+		}
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err == nil && ip.Is4() && !slices.Contains(addrs, ip) {
+			addrs = append(addrs, ip)
+		}
+	}
+	return addrs
 }
 
 // warnNativeSpotify logs a warning for each room whose renderer the host

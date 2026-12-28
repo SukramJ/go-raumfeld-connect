@@ -27,9 +27,10 @@ stage.
 
 ```
 doc.go                 module doc; license_header_test.go guards the licence header
-cmd/raumfeld-connect/  entry point; --host prints zones/renderer state; --play-tone <room> streams a test tone, --airplay <room,…> bridges AirPlay 2 per room (zone formed if needed), --spotify <room,…> Spotify Connect via librespot, together or alone; all restore the zone
+cmd/raumfeld-connect/  entry point; --host prints zones/renderer state; --play-tone <room> streams a test tone, --airplay <room,…> bridges AirPlay 2 per room (zone formed if needed), --spotify <room,…> Spotify Connect via librespot, together or alone; all restore the zone; --spotify-announce separates speakers sharing one Spotify mDNS name
 internal/airplay/      shairport-sync subprocess (stdout PCM) and its volume hook
 internal/spotify/      librespot subprocess (pipe PCM, paced), its --onevent hook and the softvol undo
+internal/announce/     mDNS query + avahi-publish: a name each for speakers whose own Spotify Connect shares one
 internal/host/         Raumfeld host HTTP API client (session handling, getZones, listDevices)
 internal/upnp/         UPnP device description + SOAP client, measured read and write wrappers
 internal/stream/       live PCM-as-WAV HTTP handler (one client at a time), a paced test-tone Source, Live (paced, gap-filling) and Paced (reads a producer at playback pace)
@@ -406,6 +407,30 @@ device before code depends on it.
   65535 (peak 32768) and 0 (peak 1), consistent with linear.
   At V = 0 the output still runs with peak 1 (dither "tpdf" is logged).
   F32 output is not measured.
+- **One S have Spotify Connect of their own and share its mDNS name**
+  (measured 2026-12-28, three One S;
+  `captures/spotify_mdns_2026-12-28`): `GET :<port>/zc?action=getInfo`
+  answers 200, `statusString` "OK", with the room as `remoteName`; the
+  port differs per device. All three announce the instance `one-s` on the host
+  `one-s.local`; that host resolves to all three addresses, and
+  resolving the instance gave now one port, now another. In the app two
+  of the rooms alternated (owner). Announced additionally under a name each
+  (`dns-sd -P` on the Mac: own host name, IP, port, same TXT), the app
+  listed all of them, and sound was confirmed in one of Terrassendach and
+  Wannenbad and in at least one of the two Melanie entries (owner).
+  `getZones` does not mark these rooms with `spotifyConnect`
+  (`captures/spotify_native_2026-12-28`), so `warnNativeSpotify` stays
+  silent for them.
+- **mDNS query port** (same capture, Debian LXC behind a UniFi mDNS
+  repeater): queried from source port 5353, all three speakers' SRV
+  records arrived within 0.25 s in 4 of 4 rounds; from an ephemeral
+  port, none in 4 rounds. The repeater replaces the source address, so a
+  reply does not tell which speaker sent it.
+- **librespot depends on the Spotify account** (2026-12-28): one account
+  got `error audio key 0 1` for every track and no PCM; another played
+  the same day. librespot issue #1649 (maintainer, 2026-11-07) reports
+  the same for "an increasing number of Spotify accounts" and knows no
+  workaround.
 - **Vendor devices**: `RaumfeldDevice:1` (SetupService: info, network,
   firmware update), `ConfigDevice:1` (ConfigService: preferences), and a
   `MediaServer:1` with an extended ContentDirectory (queues, station

@@ -6,11 +6,12 @@
 #
 # Builds nqptp and shairport-sync (AirPlay 2, stdout backend) from pinned
 # release tags — Debian's shairport-sync package lacks AirPlay 2 — and runs
-# nqptp as its own service; builds librespot (Spotify Connect, pipe backend)
-# from its pinned release tag with Debian's Rust toolchain. Then downloads a raumfeld-connect release,
+# nqptp as its own service. Then downloads a raumfeld-connect release,
 # verifies its SHA-256 checksum, installs it under /opt/go-raumfeld-connect,
 # creates a dedicated `raumfeld` system user, asks for the Raumfeld host and
-# the rooms to offer over AirPlay and Spotify Connect, and registers a hardened systemd service.
+# the rooms to offer over AirPlay and Spotify Connect, builds librespot
+# (Spotify Connect, pipe backend) from its pinned release tag with Debian's
+# Rust toolchain if a room uses it, and registers a hardened systemd service.
 #
 # Designed for the curl|bash idiom:
 #
@@ -136,7 +137,7 @@ apt-get install -y -qq --no-install-recommends \
 	libpopt-dev libconfig-dev avahi-daemon libavahi-client-dev libssl-dev libsoxr-dev \
 	libplist-dev libsodium-dev uuid-dev libgcrypt-dev xxd libplist-utils \
 	libavutil-dev libavcodec-dev libavformat-dev \
-	cargo rustc >/dev/null
+	avahi-utils >/dev/null
 systemctl enable --now avahi-daemon >/dev/null
 ok "packages installed, avahi-daemon running"
 
@@ -202,19 +203,6 @@ fetch_tag https://github.com/mikebrady/shairport-sync.git "${SRC_DIR}/shairport-
 install -d -m 0755 -o root -g root "$PREFIX"
 install -m 0755 -o root -g root "${SRC_DIR}/shairport-sync/shairport-sync" "${PREFIX}/shairport-sync"
 ok "$("${PREFIX}/shairport-sync" -V)"
-
-# --- librespot --------------------------------------------------------------
-
-info "building librespot ${LIBRESPOT_TAG} (${LIBRESPOT_FEATURES}) — this takes a while"
-fetch_tag https://github.com/librespot-org/librespot.git "${SRC_DIR}/librespot" "$LIBRESPOT_TAG"
-(
-	cd "${SRC_DIR}/librespot"
-	CARGO_HOME="${SRC_DIR}/cargo" cargo build --release --locked --quiet \
-		--no-default-features --features "$LIBRESPOT_FEATURES"
-)
-# Only the binary: raumfeld-connect starts one instance per room.
-install -m 0755 -o root -g root "${SRC_DIR}/librespot/target/release/librespot" "${PREFIX}/librespot"
-ok "$("${PREFIX}/librespot" --version | head -n1)"
 
 # --- raumfeld-connect -------------------------------------------------------
 
@@ -303,9 +291,9 @@ else
 		warn "could not read rooms from ${RAUMFELD_HOST} — check the address and the network"
 	fi
 	RAUMFELD_ROOMS="$(prompt 'Rooms to offer over AirPlay (comma-separated)' "$rooms_found")"
-	printf '\n%sSpotify Connect is for rooms without it of their own; a room the%s\n' "${DIM}" "${RESET}" > /dev/tty 2>/dev/null || true
-	printf '%sRaumfeld app already offers to Spotify would be listed twice.%s\n\n' "${DIM}" "${RESET}" > /dev/tty 2>/dev/null || true
-	RAUMFELD_SPOTIFY_ROOMS="$(prompt 'Rooms to offer over Spotify Connect (comma-separated, empty for none)' "")"
+	printf '\n%sThis is for rooms without Spotify Connect of their own (One S and%s\n' "${DIM}" "${RESET}" > /dev/tty 2>/dev/null || true
+	printf '%sCinebar Lux have it); a room that has it would be listed twice.%s\n\n' "${DIM}" "${RESET}" > /dev/tty 2>/dev/null || true
+	RAUMFELD_SPOTIFY_ROOMS="$(prompt 'Rooms to offer over Spotify Connect through librespot (comma-separated, empty for none)' "")"
 	[ -n "$RAUMFELD_ROOMS$RAUMFELD_SPOTIFY_ROOMS" ] || die "at least one room is required"
 
 	tmp_cfg="$(mktemp)"
@@ -321,7 +309,8 @@ RAUMFELD_HOST=${RAUMFELD_HOST}
 RAUMFELD_ROOMS=${RAUMFELD_ROOMS}
 
 # Comma-separated rooms offered as Spotify Connect devices of the same name
-# (librespot); empty for none.
+# (librespot); empty for none. Run the installer again after adding the
+# first one: it builds librespot only when it is needed.
 RAUMFELD_SPOTIFY_ROOMS=${RAUMFELD_SPOTIFY_ROOMS}
 
 # Further flags (see: raumfeld-connect --help), e.g.
@@ -336,6 +325,26 @@ EOF
 	install -m 0640 -o root -g "$SERVICE_GROUP" "$tmp_cfg" "$CONFIG_FILE"
 	rm -f "$tmp_cfg"
 	ok "wrote ${CONFIG_FILE} (mode 0640, group ${SERVICE_GROUP})"
+fi
+
+# --- librespot --------------------------------------------------------------
+
+# Only built when a room is offered through it: the Rust build needs far
+# more memory than the service (it was killed in a container with 256 MB).
+if grep -Eq "^RAUMFELD_SPOTIFY_ROOMS=[\"']?[^\"' ]" "$CONFIG_FILE"; then
+	apt-get install -y -qq --no-install-recommends cargo rustc >/dev/null
+	info "building librespot ${LIBRESPOT_TAG} (${LIBRESPOT_FEATURES}) — this takes a while"
+	fetch_tag https://github.com/librespot-org/librespot.git "${SRC_DIR}/librespot" "$LIBRESPOT_TAG"
+	(
+		cd "${SRC_DIR}/librespot"
+		CARGO_HOME="${SRC_DIR}/cargo" cargo build --release --locked --quiet \
+			--no-default-features --features "$LIBRESPOT_FEATURES"
+	)
+	# Only the binary: raumfeld-connect starts one instance per room.
+	install -m 0755 -o root -g root "${SRC_DIR}/librespot/target/release/librespot" "${PREFIX}/librespot"
+	ok "$("${PREFIX}/librespot" --version | head -n1)"
+else
+	ok "no room in RAUMFELD_SPOTIFY_ROOMS — librespot not built"
 fi
 
 # --- systemd unit -----------------------------------------------------------
@@ -367,7 +376,7 @@ Group=${SERVICE_GROUP}
 EnvironmentFile=${CONFIG_FILE}
 # \${VAR} keeps a room list with spaces as one argument; \$RAUMFELD_ARGS is
 # split into words.
-ExecStart=${PREFIX}/raumfeld-connect --host=\${RAUMFELD_HOST} --airplay=\${RAUMFELD_ROOMS} --shairport-sync=${PREFIX}/shairport-sync --spotify=\${RAUMFELD_SPOTIFY_ROOMS} --librespot=${PREFIX}/librespot \$RAUMFELD_ARGS
+ExecStart=${PREFIX}/raumfeld-connect --host=\${RAUMFELD_HOST} --airplay=\${RAUMFELD_ROOMS} --shairport-sync=${PREFIX}/shairport-sync --spotify=\${RAUMFELD_SPOTIFY_ROOMS} --librespot=${PREFIX}/librespot --spotify-announce \$RAUMFELD_ARGS
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
@@ -426,7 +435,7 @@ cat <<EOF
 
 ${GREEN}${BOLD}install complete${RESET} — go-raumfeld-connect ${VERSION} (linux/${ARCH})
 
-  binaries     ${PREFIX}/{raumfeld-connect,shairport-sync,librespot}
+  binaries     ${PREFIX}
   nqptp        /usr/local/bin/nqptp (service nqptp)
   config       ${CONFIG_FILE}
   unit         ${SYSTEMD_UNIT}

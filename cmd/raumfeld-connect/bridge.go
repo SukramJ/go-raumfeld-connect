@@ -42,6 +42,8 @@ const (
 	sessionActive sessionKind = iota
 	sessionInactive
 	sessionVolume
+	sessionPaused
+	sessionResumed
 )
 
 // sessionEvent is a session change; zoneVolume is set for sessionVolume.
@@ -172,6 +174,10 @@ func spotifyReceiver(ctx context.Context, room string, rcv *spotify.Receiver, ma
 				se = sessionEvent{kind: sessionActive}
 			case spotify.Inactive:
 				se = sessionEvent{kind: sessionInactive}
+			case spotify.Paused:
+				se = sessionEvent{kind: sessionPaused}
+			case spotify.Resumed:
+				se = sessionEvent{kind: sessionResumed}
 			case spotify.Volume:
 				se = sessionEvent{kind: sessionVolume, zoneVolume: spotify.ZoneVolume(ev.Volume, maxVolume)}
 			}
@@ -202,19 +208,23 @@ func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOption
 		case err := <-exited:
 			return err
 		case <-owners.released():
-			if b.active && b.t == nil {
+			if b.active && !b.paused && b.t == nil {
 				b.takeOver(ctx) // a zone we wait for may be free now
 			}
 		case ev := <-rcv.events:
 			switch ev.kind {
 			case sessionActive:
-				b.active = true
+				b.active, b.paused = true, false
 				b.takeOver(ctx)
 			case sessionInactive:
-				b.active = false
+				b.active, b.paused = false, false
 				b.end(ctx, false)
 			case sessionVolume:
 				b.setVolume(ctx, ev.zoneVolume)
+			case sessionPaused:
+				b.pause(ctx)
+			case sessionResumed:
+				b.resume(ctx)
 			}
 		}
 	}
@@ -228,6 +238,7 @@ type bridge struct {
 	volume int // zone volume to apply, -1 = leave unchanged
 	owners *zoneOwners
 	active bool // the session is active
+	paused bool // the active session is paused
 
 	t       *target // nil while the zone is not ours
 	s       *saved
@@ -260,7 +271,6 @@ func (b *bridge) takeOver(ctx context.Context) {
 		b.owners.release(t.zone.UDN, b.o.room)
 		return
 	}
-	start := time.Now()
 	if err := t.start(ctx, b.log, b.volume); err != nil {
 		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
 		t.restore(ctx, b.log, s)
@@ -269,18 +279,13 @@ func (b *bridge) takeOver(ctx context.Context) {
 	}
 	b.t, b.s = t, s
 	b.playing.Store(true)
-	if state, err := t.watch(ctx, b.log, start, time.Now().Add(5*time.Second)); err == nil && state != "PLAYING" {
-		b.log.Warn(b.kind+".not_playing", slog.String("state", state), slog.Duration("after", time.Since(start).Round(time.Second)))
-	}
 }
 
 // end gives the zone up when the session ends: to another room of the zone
 // whose session is active, else by restoring it. On shutdown the zone is
 // always restored, since the other bridges stop too.
 func (b *bridge) end(ctx context.Context, shutdown bool) {
-	for _, ho := range b.owners.unwait(b.o.room) {
-		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
-	}
+	b.stopWaiting(ctx)
 	if b.t == nil {
 		return
 	}
@@ -292,6 +297,47 @@ func (b *bridge) end(ctx context.Context, shutdown bool) {
 	}
 	b.t, b.s = nil, nil
 	b.playing.Store(false)
+}
+
+// stopWaiting withdraws from the zones we wait for.
+func (b *bridge) stopWaiting(ctx context.Context) {
+	for _, ho := range b.owners.unwait(b.o.room) {
+		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
+	}
+}
+
+// pause pauses the zone. Leaving it to play the silence that follows would
+// let it play out what it has buffered first.
+func (b *bridge) pause(ctx context.Context) {
+	b.paused = true
+	if b.t == nil {
+		b.stopWaiting(ctx) // resume asks for the zone again
+		return
+	}
+	err := upnp.Pause(ctx, b.t.hc, b.t.zone.Transport)
+	b.log.Info(b.kind+".paused", slog.Any("err", err))
+}
+
+// resume plays the zone again, or takes it over if the session was paused
+// before it got the zone. A zone that does not play again is given up and
+// taken over anew.
+func (b *bridge) resume(ctx context.Context) {
+	b.paused = false
+	if b.t == nil {
+		b.takeOver(ctx)
+		return
+	}
+	start := time.Now()
+	err := b.t.play(ctx, b.log)
+	if err != nil {
+		if ctx.Err() == nil {
+			b.log.Error(b.kind+".resume", slog.String("err", err.Error()))
+			b.end(ctx, false)
+			b.takeOver(ctx)
+		}
+		return
+	}
+	b.log.Info(b.kind+".resumed", slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
 }
 
 func (b *bridge) setVolume(ctx context.Context, v int) {

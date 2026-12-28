@@ -39,6 +39,10 @@ func TestWriteWrappers(t *testing.T) {
 			func(hc *http.Client, s Service) error { return Play(ctx, hc, s) },
 		},
 		{
+			ServiceAVTransport, "Pause", "<InstanceID>0</InstanceID></u:Pause>",
+			func(hc *http.Client, s Service) error { return Pause(ctx, hc, s) },
+		},
+		{
 			ServiceAVTransport, "Stop", "<InstanceID>0</InstanceID></u:Stop>",
 			func(hc *http.Client, s Service) error { return Stop(ctx, hc, s) },
 		},

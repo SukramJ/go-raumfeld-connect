@@ -46,6 +46,14 @@ func Play(ctx context.Context, hc *http.Client, svc Service) error {
 	return err
 }
 
+// Pause pauses playback. A zone renderer playing an endless live stream
+// drops the stream's connection when Play resumes it, and fetches the URI
+// again (measured 2026-12-28).
+func Pause(ctx context.Context, hc *http.Client, svc Service) error {
+	_, err := Call(ctx, hc, svc, "Pause", instance0)
+	return err
+}
+
 // Stop stops playback.
 func Stop(ctx context.Context, hc *http.Client, svc Service) error {
 	_, err := Call(ctx, hc, svc, "Stop", instance0)

@@ -57,6 +57,8 @@ const (
 	Active   EventKind = "active"   // audio began, the session is active
 	Inactive EventKind = "inactive" // ActiveTimeout passed after play ended
 	Volume   EventKind = "volume"   // the app changed the volume
+	Paused   EventKind = "paused"   // the app paused an active session
+	Resumed  EventKind = "resumed"  // a paused session plays again
 )
 
 // Event is one session change.
@@ -192,7 +194,7 @@ func shellQuote(s string) string {
 
 // rawEvent is one hook call as it bears on the zone.
 type rawEvent struct {
-	kind   EventKind // Active: audio runs; Inactive: audio stopped; Volume
+	kind   EventKind // Active: audio runs; Inactive: audio stopped; Paused; Volume
 	volume int
 }
 
@@ -205,7 +207,9 @@ func hookLine(env func(string) string) (string, error) {
 	switch ev := env("PLAYER_EVENT"); ev {
 	case "playing":
 		return string(Active), nil
-	case "paused", "stopped", "session_disconnected":
+	case "paused":
+		return string(Paused), nil
+	case "stopped", "session_disconnected":
 		return string(Inactive), nil
 	case "sink":
 		switch st := env("SINK_STATUS"); st {
@@ -240,7 +244,7 @@ func parseVolume(s string) (int, error) {
 func parseEvent(line string) (rawEvent, error) {
 	f := strings.Fields(line)
 	switch {
-	case len(f) == 1 && (f[0] == string(Active) || f[0] == string(Inactive)):
+	case len(f) == 1 && (f[0] == string(Active) || f[0] == string(Inactive) || f[0] == string(Paused)):
 		return rawEvent{kind: EventKind(f[0])}, nil
 	case len(f) == 2 && f[0] == string(Volume):
 		v, err := parseVolume(f[1])
@@ -293,21 +297,30 @@ func acceptEvents(ctx context.Context, ln net.Listener, raw chan<- rawEvent, log
 	}
 }
 
+// drainTime is meant to exceed the audio left in the pipe when librespot
+// pauses: 64 KiB, Linux's default pipe size, are 0.37 s.
+const drainTime = time.Second
+
 // session turns hook calls into session changes: Active when audio runs,
 // Inactive once it has not run for timeout. A pause, a disconnect and the
-// end of the queue all look alike here; the zone is kept through short
+// end of the queue all start that timer; the zone is kept through short
 // pauses. An active session that has written no audio for timeout ends
 // too: unpaced, a run ended in a loop of unplayable tracks after "playing"
 // with no bytes and no pause or stop event (2026-12-19). Volumes also set
 // the gain that undoes librespot's attenuation.
+//
+// Only "paused" gives Paused. The end of the queue closes the sink and
+// stops without it, and the audio still buffered then must play out.
 func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *gain, timeout time.Duration, log *slog.Logger) {
 	var (
 		active      bool
+		paused      bool
+		pausedAt    time.Time
 		activeSince time.Time
 		idle        <-chan time.Time
 		timer       *time.Timer
 	)
-	starve := time.NewTicker(max(timeout/2, 10*time.Millisecond))
+	starve := time.NewTicker(max(min(timeout/2, time.Second), 10*time.Millisecond))
 	defer starve.Stop()
 	stopTimer := func() {
 		if timer != nil {
@@ -330,6 +343,15 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 			return
 		case <-starve.C:
 			last := g.lastData()
+			// Audio that keeps coming after the pipe has drained means the
+			// session is not paused (hook calls can overlap).
+			if paused && last.Sub(pausedAt) > drainTime {
+				stopTimer()
+				paused = false
+				if !emit(Event{Kind: Resumed}) {
+					return
+				}
+			}
 			if last.Before(activeSince) {
 				last = activeSince
 			}
@@ -349,7 +371,7 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 				continue
 			}
 			timer, idle = nil, nil
-			active = false
+			active, paused = false, false
 			if !emit(Event{Kind: Inactive}) {
 				return
 			}
@@ -357,16 +379,27 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 			switch ev.kind {
 			case Active:
 				stopTimer()
-				if !active {
-					active, activeSince = true, time.Now()
-					if !emit(Event{Kind: Active}) {
-						return
-					}
+				kind := Active
+				switch {
+				case paused:
+					kind = Resumed
+				case active:
+					continue
 				}
-			case Inactive:
+				active, paused, activeSince = true, false, time.Now()
+				if !emit(Event{Kind: kind}) {
+					return
+				}
+			case Inactive, Paused:
 				if active && timer == nil {
 					timer = time.NewTimer(timeout)
 					idle = timer.C
+				}
+				if ev.kind == Paused && active && !paused {
+					paused, pausedAt = true, time.Now()
+					if !emit(Event{Kind: Paused}) {
+						return
+					}
 				}
 			case Volume:
 				g.volume.Store(int32(ev.volume)) //nolint:gosec // parseVolume bounds it to 0..65535
@@ -374,6 +407,7 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 				if !emit(Event{Kind: Volume, Volume: ev.volume}) {
 					return
 				}
+			case Resumed: // derived here, no hook sends it
 			}
 		}
 	}

@@ -29,7 +29,7 @@ func TestHookLine(t *testing.T) {
 		{map[string]string{"PLAYER_EVENT": "playing", "POSITION_MS": "3025"}, "active", false},
 		{map[string]string{"PLAYER_EVENT": "sink", "SINK_STATUS": "running"}, "active", false},
 		{map[string]string{"PLAYER_EVENT": "sink", "SINK_STATUS": "closed"}, "inactive", false},
-		{map[string]string{"PLAYER_EVENT": "paused"}, "inactive", false},
+		{map[string]string{"PLAYER_EVENT": "paused"}, "paused", false},
 		{map[string]string{"PLAYER_EVENT": "stopped"}, "inactive", false},
 		{map[string]string{"PLAYER_EVENT": "session_disconnected"}, "inactive", false},
 		{map[string]string{"PLAYER_EVENT": "volume_changed", "VOLUME": "32767"}, "volume 32767", false},
@@ -273,4 +273,41 @@ func TestSessionEndsWithoutAudio(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("session kept without audio")
 	}
+}
+
+func TestSessionPause(t *testing.T) {
+	t.Parallel()
+	raw := make(chan rawEvent)
+	events := make(chan Event, 4)
+	g := &gain{}
+	go session(t.Context(), raw, events, g, 3*time.Second, slog.New(slog.DiscardHandler))
+	expect := func(want EventKind) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got.Kind != want {
+				t.Fatalf("event = %s, want %s", got.Kind, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no event, want %s", want)
+		}
+	}
+	raw <- rawEvent{kind: Paused} // session arrives paused: nothing to pause
+	raw <- rawEvent{kind: Active}
+	expect(Active)
+	raw <- rawEvent{kind: Inactive} // "sink closed"
+	raw <- rawEvent{kind: Paused}
+	expect(Paused)
+	raw <- rawEvent{kind: Active} // "sink running"
+	raw <- rawEvent{kind: Active} // "playing"
+	expect(Resumed)
+	raw <- rawEvent{kind: Inactive} // end of the queue: no Paused
+	expect(Inactive)
+
+	raw <- rawEvent{kind: Active}
+	expect(Active)
+	raw <- rawEvent{kind: Paused}
+	expect(Paused)
+	g.last.Store(time.Now().Add(2 * drainTime).UnixNano()) // audio keeps coming
+	expect(Resumed)
 }

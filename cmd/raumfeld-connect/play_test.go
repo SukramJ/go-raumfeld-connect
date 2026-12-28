@@ -89,3 +89,21 @@ func TestStartWakesRoomThatRefusesPlay(t *testing.T) {
 		})
 	}
 }
+
+func TestBridgePauseResume(t *testing.T) {
+	t.Parallel()
+	f := &fakeTransport{state: "PLAYING", status: "OK"}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	b := &bridge{log: slog.New(slog.DiscardHandler), kind: "spotify", active: true, t: &target{
+		hc: srv.Client(), zone: &zone.Zone{Transport: upnp.Service{Type: upnp.ServiceAVTransport, ControlURL: srv.URL}},
+	}}
+	b.pause(t.Context())
+	if !b.paused {
+		t.Error("not paused")
+	}
+	b.resume(t.Context())
+	if want := []string{"Pause", "Play"}; b.paused || !slices.Equal(f.actions, want) {
+		t.Errorf("paused = %v, actions = %q, want %q", b.paused, f.actions, want)
+	}
+}

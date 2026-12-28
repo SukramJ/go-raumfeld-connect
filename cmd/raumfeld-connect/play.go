@@ -225,11 +225,13 @@ func (t *target) play(ctx context.Context, log *slog.Logger) error {
 			if tries > 0 {
 				log.Info("play.woken", slog.Int("tries", tries), slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
 			}
+			log.Info("play.playing", slog.Duration("after", time.Since(start).Round(10*time.Millisecond)))
 			return nil
 		case time.Since(start) > playTimeout:
 			if refused {
 				return fmt.Errorf("room %q still in standby after %d wake attempts: %s", t.zone.Room.Name, tries, ti.Status)
 			}
+			log.Warn("play.not_playing", slog.String("state", ti.State), slog.String("status", ti.Status))
 			return nil
 		case !refused:
 			continue

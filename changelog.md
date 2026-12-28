@@ -18,6 +18,14 @@
 - `script/install.sh` builds librespot from its `v0.8.0` tag with Debian's
   Rust toolchain and asks for the Spotify rooms.
 
+### Changed
+
+- **Pausing in Spotify pauses the zone.** The zone played out its buffer
+  first; now it gets `Pause`, and `Play` when the app resumes. The second
+  or two still in the buffer is skipped on resume.
+- Volume changes and pauses right after the start take effect at once; the
+  bridge watched the zone for 5 s before it handled them.
+
 ### Fixed
 
 - **The bridge retries when the zone ignores `Play` because of standby.**

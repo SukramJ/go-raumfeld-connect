@@ -1,3 +1,32 @@
+# Version 0.4.0 (2026-12-28)
+
+## What's Changed
+
+### Added
+
+- **One S no longer hide each other in the Spotify app**
+  (`--spotify-announce`, on in the installed service). The speakers have Spotify Connect of their own, but
+  announce it under one shared mDNS name, so the app listed them
+  alternately. The bridge queries mDNS every 30 s, asks each speaker which
+  service is its own, and announces it under a separate name through
+  `avahi-publish`. The app talks to the speaker directly: no librespot, no
+  audio through the bridge. Nothing is changed on the speakers.
+  Rooms listed in `RAUMFELD_SPOTIFY_ROOMS` then appear twice; empty the
+  setting and restart the service.
+
+### Changed
+
+- `script/install.sh` builds librespot only when `RAUMFELD_SPOTIFY_ROOMS`
+  names a room, and installs `avahi-utils`. The build ran out of memory in
+  a container with 256 MB. After adding the first room, run the installer
+  again instead of only restarting the service.
+
+### Known issues
+
+- Spotify refuses some accounts the audio keys librespot needs (`error
+  audio key 0 1`, librespot issue #1649): tracks are skipped without sound.
+  The speakers' own Spotify Connect does not involve librespot.
+
 # Version 0.3.0 (2026-12-28)
 
 ## What's Changed

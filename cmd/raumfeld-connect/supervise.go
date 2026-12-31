@@ -54,7 +54,9 @@ func (s *supervised) launch(ctx context.Context) (*instance, error) {
 		cancel()
 		return nil, err
 	}
-	s.stream.Store(stream.NewHandler(rcv.source, s.log))
+	if old := s.stream.Swap(stream.NewHandler(rcv.source, s.log)); old != nil {
+		old.End()
+	}
 	return &instance{receiver: rcv, ctx: ctx, cancel: cancel}, nil
 }
 
@@ -75,7 +77,12 @@ func (s *supervised) run(ctx context.Context, inst *instance) error {
 		err := s.follow(inst.ctx, inst.receiver) //nolint:contextcheck // launch derived it from ctx
 		inst.cancel()
 		if ctx.Err() != nil {
-			return err
+			// The stop is wanted, however the process took it: the signal
+			// may also have reached it before this process.
+			if err != nil {
+				s.log.Info(s.kind+".stopped", slog.String("err", err.Error()))
+			}
+			return nil
 		}
 		left := s.up.Add(-1)
 		if !rest(ctx, stopGrace) {

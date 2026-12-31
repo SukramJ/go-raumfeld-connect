@@ -5,18 +5,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
+	"github.com/SukramJ/go-raumfeld-connect/internal/stream"
 )
 
 // logBuffer collects the log of a run.
@@ -118,4 +124,74 @@ exec sleep 30
 	if err := result(t, res); err != nil {
 		t.Errorf("runBridges = %v after the end was asked for, want nil", err)
 	}
+}
+
+// A stop signal can reach the receiver's process before this one: its end
+// then looks unasked for, but the stop is a clean one.
+func TestStopIsCleanWhenTheReceiverEndsFirst(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &supervised{
+		log: slog.New(slog.DiscardHandler), kind: "airplay", room: "Bad", up: &atomic.Int32{},
+		follow: func(context.Context, receiver) error {
+			cancel()
+			return errors.New("shairport-sync ended by itself: signal: terminated")
+		},
+	}
+	s.up.Store(1)
+	if err := s.run(ctx, &instance{ctx: ctx, cancel: func() {}}); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+}
+
+func TestRestartEndsAClientOfTheOldProcess(t *testing.T) {
+	t.Parallel()
+	s := &supervised{log: slog.New(slog.DiscardHandler), start: func(context.Context) (receiver, error) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() { _ = pw.Close() })
+		return receiver{source: stream.NewLive(pr, stream.CD, time.Second)}, nil
+	}}
+	launch := func() {
+		inst, err := s.launch(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(inst.cancel)
+	}
+	launch()
+	w := &stuckWriter{ResponseWriter: httptest.NewRecorder(), writing: make(chan struct{}), ended: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	}()
+	<-w.writing
+	launch()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the client of the old process is still being written to")
+		close(w.ended)
+		<-done
+	}
+}
+
+// stuckWriter blocks in Write until a write deadline is set.
+type stuckWriter struct {
+	http.ResponseWriter
+	writing, ended chan struct{}
+}
+
+func (w *stuckWriter) Write([]byte) (int, error) {
+	close(w.writing)
+	<-w.ended
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (w *stuckWriter) SetWriteDeadline(d time.Time) error {
+	if !d.IsZero() {
+		close(w.ended)
+	}
+	return nil
 }

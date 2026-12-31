@@ -323,7 +323,10 @@ func serve(log *slog.Logger, port int, h http.Handler) (stop func()) {
 		Addr:              net.JoinHostPort("", strconv.Itoa(port)),
 		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
+		// No WriteTimeout or ReadTimeout: both would end a stream.
+		IdleTimeout: idleTimeout,
 	}
+	limitConns(srv, maxConns)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("play.listen", slog.String("err", err.Error()))

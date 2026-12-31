@@ -56,7 +56,9 @@ The wizard prompts read from `/dev/tty`, so they work over the
 `curl | bash` pipe. An existing `/etc/go-raumfeld-connect/raumfeld-connect.env`
 is never touched. Speakers with Spotify Connect of their own (One S) need
 no setting; to offer another room through librespot, put
-`RAUMFELD_SPOTIFY_ROOMS=<room,…>` into it and run the installer again. Supports `linux/amd64` and `linux/arm64`.
+`RAUMFELD_SPOTIFY_ROOMS=<room,…>` into it and run the installer again. A room
+listed for AirPlay and Spotify is played to by one of them at a time; the
+second session waits. Supports `linux/amd64` and `linux/arm64`.
 
 Network: the machine needs a fixed LAN address. The Raumfeld host fetches
 the audio from it on TCP 59317, AirPlay senders reach it on TCP 7000 and

@@ -1,3 +1,39 @@
+# Unreleased
+
+## What's Changed
+
+### Changed
+
+- **A receiver that ends by itself is started again.** When the
+  shairport-sync or librespot process of one room ends while others run,
+  the log names the room at once and the process is restarted after 1 s,
+  then after a pause that doubles up to 5 min. When the last running
+  receiver ends, raumfeld-connect exits with an error, so that systemd
+  restarts the service. Before, the room stayed silent without a log entry,
+  and with a single room the service stayed down.
+- A room listed for AirPlay and Spotify is played to by one of them at a
+  time: the second session waits until the first one ends, and the room then
+  gets back the source, volume, standby and zone it had before the first.
+- A room named twice in one list gets one receiver.
+- When the zone cannot be looked up at the start of a session, the bridge
+  tries again every 5 s while the session lasts.
+
+### Fixed
+
+- A client that stopped reading a room's stream kept the next one waiting
+  without a limit. It now loses the stream after 0.5 s at most; until
+  somebody else asks for the stream, it may stay as long as it likes.
+- The stream server closes connections without a request after 30 s and
+  keeps 128 at most. A request that waits for the stream ends when its
+  client leaves.
+- `--spotify-announce` limits what one round takes in, asks and probes, so
+  that a network with many or wrong mDNS records does not hold it up.
+  Names nobody answers for any more are forgotten. A TXT record that cannot
+  be announced no longer keeps a speaker's other record from being used.
+- A failed connection to a receiver's event socket no longer ends the
+  session events of that room, and a very long log line of shairport-sync or
+  librespot no longer blocks it.
+
 # Version 0.4.0 (2026-12-28)
 
 ## What's Changed

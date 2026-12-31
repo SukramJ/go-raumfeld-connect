@@ -38,6 +38,7 @@ internal/zone/         room name → zone renderer (getZones + listDevices + des
 internal/version/      build-info package (Version/Commit/BuildDate, set via ldflags)
 script/                extract-release-notes.sh; install.sh (Debian/LXC: builds nqptp + shairport-sync + librespot, installs the service)
 notes/handover.md      state, decisions, open items and next steps (handover of 2026-10-15)
+notes/security/        audit-profile.md: what a security audit starts from (entry points, assumptions, accepted decisions, slices)
 .github/workflows/     ci.yml (lint/test/build/audit), codeql.yml, release-on-tag.yml, dependabot-auto-merge.yml
 ```
 

@@ -25,9 +25,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
@@ -107,7 +109,8 @@ func main() {
 	}
 	switch {
 	case bridging:
-		err = runBridges(logger, bridgeConfig{
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err = runBridges(ctx, logger, bridgeConfig{
 			airplayRooms: splitRooms(*airplayRoom),
 			airplay: airplay.Config{
 				Bin: *shairport, Port: *airplayPort, Buffer: *airplayBuffer,
@@ -123,6 +126,7 @@ func main() {
 		}, playOptions{
 			host: *hostAddr, port: *port, advertise: *advertise, volume: *volume, formZone: true,
 		})
+		stop()
 	case *room != "":
 		ctx, cancel := context.WithTimeout(context.Background(), *toneFor+30*time.Second)
 		err = playTone(ctx, logger, playOptions{

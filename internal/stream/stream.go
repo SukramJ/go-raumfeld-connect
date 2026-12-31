@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // Format describes interleaved signed little-endian PCM.
@@ -61,21 +62,76 @@ func wavHeader(f Format) []byte {
 	return h
 }
 
+// takeoverGrace is how long a client that has lost the stream may take to
+// accept what is already being written to it. A client that reads is done
+// within the 100 ms of one write; it is chosen, not measured.
+const takeoverGrace = 500 * time.Millisecond
+
 // Handler serves one Source to one client at a time. A new request takes
 // over: the previous one is cancelled, so a renderer that re-fetches does
-// not split the audio between two connections.
+// not split the audio between two connections. A client that stops reading
+// keeps its connection until then, however long that takes: a paused zone
+// fetches the URL again on the next Play (measured 2026-12-28), and
+// how long it keeps the old connection until then is not measured.
 type Handler struct {
 	src Source
 	log *slog.Logger
 
-	mu     sync.Mutex
+	reading chan struct{} // holds one token while a client reads src
+
+	mu  sync.Mutex
+	cur *client // the newest client, nil when it has left
+}
+
+// client is a request for the stream.
+type client struct {
 	cancel context.CancelFunc
-	done   chan struct{} // closed when the current client's copy returns
+	rc     *http.ResponseController
 }
 
 // NewHandler returns a handler streaming src.
 func NewHandler(src Source, log *slog.Logger) *Handler {
-	return &Handler{src: src, log: log}
+	return &Handler{src: src, log: log, reading: make(chan struct{}, 1)}
+}
+
+// enter makes c the newest client and stops the one before it, ending a
+// write that client does not accept.
+func (h *Handler) enter(c *client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopCurrent()
+	h.cur = c
+}
+
+// End ends the current client's stream. It is for a Handler whose Source
+// is replaced by another one.
+func (h *Handler) End() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopCurrent()
+}
+
+// stopCurrent needs h.mu.
+func (h *Handler) stopCurrent() {
+	if h.cur == nil {
+		return
+	}
+	h.cur.cancel()
+	if err := h.cur.rc.SetWriteDeadline(time.Now().Add(takeoverGrace)); err != nil {
+		h.log.Warn("stream.takeover", slog.String("err", err.Error()))
+	}
+	h.cur = nil
+}
+
+// leave must run before c's request ends: net/http clears the write
+// deadline between two requests of a connection, and one set after that
+// would hit the next request.
+func (h *Handler) leave(c *client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cur == c {
+		h.cur = nil
+	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -93,17 +149,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	done := make(chan struct{})
-	defer close(done)
-	h.mu.Lock()
-	prevCancel, prevDone := h.cancel, h.done
-	h.cancel, h.done = cancel, done
-	h.mu.Unlock()
-	// The source is read by one client at a time: stop the previous one and
-	// wait until it has left the read loop.
-	if prevCancel != nil {
-		prevCancel()
-		<-prevDone
+	c := &client{cancel: cancel, rc: http.NewResponseController(w)}
+	h.enter(c)
+	defer h.leave(c)
+	// The source is read by one client at a time: wait until the previous
+	// one has left the read loop, unless this one is gone before that.
+	select {
+	case h.reading <- struct{}{}:
+		defer func() { <-h.reading }()
+	case <-ctx.Done():
+		return
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	h.log.Info("stream.client", slog.String("remote", r.RemoteAddr), slog.String("path", r.URL.Path),

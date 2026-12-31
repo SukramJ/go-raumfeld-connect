@@ -13,12 +13,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/signal"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
@@ -66,15 +64,17 @@ type bridgeConfig struct {
 	avahi        string // avahi-publish binary
 }
 
-// runBridges runs one receiver per room and kind until SIGINT or SIGTERM;
+// runBridges runs one receiver per room and kind until ctx ends;
 // the streams share one HTTP port under per-receiver paths. AirPlay
 // receivers take consecutive RTSP ports from bc.airplay.Port. Each room's
 // zone is taken over when its session becomes active and restored when it
 // ends, so a zone is left alone while nobody plays to it. Receivers whose
-// rooms share a zone share it: the first session plays, the others wait
-// until it is released.
-func runBridges(log *slog.Logger, bc bridgeConfig, o playOptions) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// rooms share a zone, or that offer the same room, share it: the first
+// session plays, the others wait until it is released. A receiver whose
+// process ends is started again; when none is left running, runBridges
+// returns an error.
+func runBridges(ctx context.Context, log *slog.Logger, bc bridgeConfig, o playOptions) error {
+	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	exe, err := os.Executable()
 	if err != nil {
@@ -92,18 +92,30 @@ func runBridges(log *slog.Logger, bc bridgeConfig, o playOptions) error {
 		errs []error
 		mu   sync.Mutex
 	)
-	run := func(rcv receiver, path string) {
-		l := log.With(slog.String("room", rcv.room), slog.String("via", rcv.kind))
+	var up atomic.Int32 // receivers running; those not started yet count
+	up.Store(int32(len(bc.airplayRooms) + len(bc.spotifyRooms)))
+	run := func(kind, room, path string, start func(context.Context) (receiver, error)) error {
+		l := log.With(slog.String("room", room), slog.String("via", kind))
 		ro := o
-		ro.room, ro.path = rcv.room, path
-		mux.Handle(path, stream.NewHandler(rcv.source, l))
+		ro.room, ro.path = room, path
+		s := &supervised{
+			log: l, kind: kind, room: room, start: start, up: &up,
+			follow: func(ctx context.Context, rcv receiver) error { return runBridge(ctx, l, rcv, ro, owners) },
+		}
+		inst, err := s.launch(ctx)
+		if err != nil {
+			return err
+		}
+		mux.Handle(path, s)
 		wg.Go(func() {
-			if err := runBridge(ctx, l, rcv, ro, owners); err != nil {
+			if err := s.run(ctx, inst); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
+				stop()
 			}
 		})
+		return nil
 	}
 	failed := func(err error) error {
 		stop()
@@ -121,20 +133,28 @@ func runBridges(log *slog.Logger, bc bridgeConfig, o playOptions) error {
 	for i, room := range bc.airplayRooms {
 		c := bc.airplay
 		c.Name, c.Port = room, bc.airplay.Port+i
-		rcv, err := airplay.Start(ctx, c, log.With(slog.String("room", room)))
-		if err != nil {
+		if err := run("airplay", room, fmt.Sprintf("/airplay/%d.wav", i), func(ctx context.Context) (receiver, error) {
+			rcv, err := airplay.Start(ctx, c, log.With(slog.String("room", room)))
+			if err != nil {
+				return receiver{}, err
+			}
+			return airplayReceiver(ctx, room, rcv, bc.maxVolume), nil
+		}); err != nil {
 			return failed(err)
 		}
-		run(airplayReceiver(ctx, room, rcv, bc.maxVolume), fmt.Sprintf("/airplay/%d.wav", i))
 	}
 	for i, room := range bc.spotifyRooms {
 		c := bc.spotify
 		c.Name = room
-		rcv, err := spotify.Start(ctx, c, log.With(slog.String("room", room)))
-		if err != nil {
+		if err := run("spotify", room, fmt.Sprintf("/spotify/%d.wav", i), func(ctx context.Context) (receiver, error) {
+			rcv, err := spotify.Start(ctx, c, log.With(slog.String("room", room)))
+			if err != nil {
+				return receiver{}, err
+			}
+			return spotifyReceiver(ctx, room, rcv, bc.maxVolume), nil
+		}); err != nil {
 			return failed(err)
 		}
-		run(spotifyReceiver(ctx, room, rcv, bc.maxVolume), fmt.Sprintf("/spotify/%d.wav", i))
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -212,7 +232,8 @@ func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOption
 	b := &bridge{log: log, kind: rcv.kind, o: o, volume: o.volume, owners: owners}
 	go logStats(ctx, log, rcv, b.playing.Load)
 
-	defer b.end(ctx, true)
+	// When only this receiver ends, a waiting one gets the zone.
+	defer func() { b.end(ctx, ctx.Err() != nil) }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -220,9 +241,10 @@ func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOption
 			return <-exited
 		case err := <-exited:
 			return err
-		case <-owners.released():
+		case <-b.again:
+			b.again = nil
 			if b.active && !b.paused && b.t == nil {
-				b.takeOver(ctx) // a zone we wait for may be free now
+				b.takeOver(ctx)
 			}
 		case ev := <-rcv.events:
 			switch ev.kind {
@@ -253,10 +275,21 @@ type bridge struct {
 	active bool // the session is active
 	paused bool // the active session is paused
 
+	// again is closed when another takeover may succeed: a zone we wait for
+	// has been freed, or retryDelay has passed since we could not reach
+	// ours. nil if there is nothing to wait for.
+	again <-chan struct{}
+
 	t       *target // nil while the zone is not ours
 	s       *saved
 	playing atomic.Bool // t != nil, for the stats goroutine
 }
+
+// retryDelay lies between a failed look-up of the zone and the next one.
+const retryDelay = 5 * time.Second
+
+// id names the receiver as a zone owner. A room can have two receivers.
+func (b *bridge) id() string { return b.kind + " " + b.o.room }
 
 func (b *bridge) takeOver(ctx context.Context) {
 	if b.t != nil {
@@ -265,46 +298,54 @@ func (b *bridge) takeOver(ctx context.Context) {
 	t, err := resolve(ctx, b.log, b.o)
 	if err != nil {
 		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
+		again := make(chan struct{})
+		time.AfterFunc(retryDelay, func() { close(again) })
+		b.again = again
 		return
 	}
-	owner, ho, ok := b.owners.acquire(t.zone.UDN, b.o.room)
+	freed := b.owners.released() // before acquire, so that no release is missed
+	owner, ho, ok := b.owners.acquire(t.zone.UDN, b.id())
 	if !ok {
-		b.owners.wait(t.zone.UDN, b.o.room)
+		b.owners.wait(t.zone.UDN, b.id())
+		b.again = freed
 		b.log.Info(b.kind+".zone_busy", slog.String("zone", t.zone.UDN), slog.String("owner", owner))
 		return
 	}
 	var s *saved
 	if ho != nil {
-		// Handed over by another room of this zone: keep the state saved
+		// Handed over by another receiver of this zone: keep the state saved
 		// before the first takeover, which is what restore must put back.
 		s = ho.s
+		if ho.t.zone.Room.UDN == t.zone.Room.UDN {
+			t.formed, t.woken = ho.t.formed, ho.t.woken // by the other receiver of our room
+		}
 		b.log.Info(b.kind+".zone_handed_over", slog.String("zone", t.zone.UDN))
 	} else if s, err = t.save(ctx, b.log); err != nil {
 		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
-		b.owners.release(t.zone.UDN, b.o.room)
+		b.owners.release(t.zone.UDN, b.id())
 		return
 	}
 	if err := t.start(ctx, b.log, b.volume); err != nil {
 		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
 		t.restore(ctx, b.log, s)
-		b.owners.release(t.zone.UDN, b.o.room)
+		b.owners.release(t.zone.UDN, b.id())
 		return
 	}
 	b.t, b.s = t, s
 	b.playing.Store(true)
 }
 
-// end gives the zone up when the session ends: to another room of the zone
-// whose session is active, else by restoring it. On shutdown the zone is
+// end gives the zone up when the session ends: to another receiver of the
+// zone whose session is active, else by restoring it. On shutdown the zone is
 // always restored, since the other bridges stop too.
 func (b *bridge) end(ctx context.Context, shutdown bool) {
 	b.stopWaiting(ctx)
 	if b.t == nil {
 		return
 	}
-	if shutdown || !b.owners.handOff(b.t.zone.UDN, b.o.room, &handoff{t: b.t, s: b.s}) {
+	if shutdown || !b.owners.handOff(b.t.zone.UDN, b.id(), &handoff{t: b.t, s: b.s}) {
 		b.t.restore(ctx, b.log, b.s)
-		b.owners.release(b.t.zone.UDN, b.o.room)
+		b.owners.release(b.t.zone.UDN, b.id())
 	} else {
 		b.log.Info(b.kind+".zone_handed_off", slog.String("zone", b.t.zone.UDN))
 	}
@@ -314,7 +355,8 @@ func (b *bridge) end(ctx context.Context, shutdown bool) {
 
 // stopWaiting withdraws from the zones we wait for.
 func (b *bridge) stopWaiting(ctx context.Context) {
-	for _, ho := range b.owners.unwait(b.o.room) {
+	b.again = nil
+	for _, ho := range b.owners.unwait(b.id()) {
 		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
 	}
 }

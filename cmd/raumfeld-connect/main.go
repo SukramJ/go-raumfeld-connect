@@ -25,8 +25,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/SukramJ/go-raumfeld-connect/internal/airplay"
@@ -106,7 +109,8 @@ func main() {
 	}
 	switch {
 	case bridging:
-		err = runBridges(logger, bridgeConfig{
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err = runBridges(ctx, logger, bridgeConfig{
 			airplayRooms: splitRooms(*airplayRoom),
 			airplay: airplay.Config{
 				Bin: *shairport, Port: *airplayPort, Buffer: *airplayBuffer,
@@ -122,6 +126,7 @@ func main() {
 		}, playOptions{
 			host: *hostAddr, port: *port, advertise: *advertise, volume: *volume, formZone: true,
 		})
+		stop()
 	case *room != "":
 		ctx, cancel := context.WithTimeout(context.Background(), *toneFor+30*time.Second)
 		err = playTone(ctx, logger, playOptions{
@@ -211,11 +216,12 @@ func valueOr[T any](v T, err error) string {
 	return fmt.Sprint(v)
 }
 
-// splitRooms splits a comma-separated room list, dropping blanks.
+// splitRooms splits a comma-separated room list, dropping blanks and
+// repeated names.
 func splitRooms(s string) []string {
 	var rooms []string
 	for r := range strings.SplitSeq(s, ",") {
-		if r = strings.TrimSpace(r); r != "" {
+		if r = strings.TrimSpace(r); r != "" && !slices.Contains(rooms, r) {
 			rooms = append(rooms, r)
 		}
 	}

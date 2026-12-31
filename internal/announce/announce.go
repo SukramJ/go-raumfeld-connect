@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -34,6 +36,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 var (
@@ -48,6 +51,29 @@ const (
 	// maxMisses is how many rounds in a row a speaker may be silent, in
 	// mDNS and on its port, before its announcement is withdrawn.
 	maxMisses = 2
+	// forgetAfter is how many rounds in a row nobody may answer for a
+	// shared name before it is forgotten.
+	forgetAfter = 10
+)
+
+// Any device can answer an mDNS query, so what one round takes in and does
+// is bounded. Where there is more than fits:
+//   - names, ports and TXT records: a new one replaces a random one;
+//   - one packet: its first maxPerPacket new entries count;
+//   - queries: up to half go to shared names, picked at random, the rest to
+//     new names in the order they come in;
+//   - probes: ports, speakers and TXT records are tried in random order.
+//
+// So a speaker whose records are kept is found sooner or later. A flood of
+// records in every round can still crowd it out.
+const (
+	maxNames     = 256 // instance names kept
+	maxPorts     = 64  // ports kept per name
+	maxTXTs      = 32  // TXT records kept per name
+	maxPerPacket = 32  // names, ports and TXT records taken from one packet
+	maxQueries   = 64  // names queried
+	maxProbes    = 256 // getInfo requests to find new speakers
+	probeTime    = 20 * time.Second
 )
 
 // Config describes the announcer.
@@ -78,11 +104,13 @@ type publication struct {
 type announcer struct {
 	cfg     Config
 	log     *slog.Logger
-	browse  func(context.Context) (map[string]*claim, error)
+	browse  func(ctx context.Context, known []string) (map[string]*claim, error)
 	info    func(ctx context.Context, addr netip.AddrPort, path string) (string, error)
 	publish func(ctx context.Context, addr netip.AddrPort, txt []string) (func(), <-chan struct{}, error)
 
-	shared map[string]bool // instance names seen with several ports
+	// shared holds the instance names seen with several ports, with the
+	// number of rounds since somebody last answered for them.
+	shared map[string]int
 	active map[netip.Addr]*publication
 }
 
@@ -98,7 +126,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) {
 		publish: func(ctx context.Context, addr netip.AddrPort, txt []string) (func(), <-chan struct{}, error) {
 			return avahiPublish(ctx, cfg.Bin, addr, txt)
 		},
-		shared: map[string]bool{}, active: map[netip.Addr]*publication{},
+		shared: map[string]int{}, active: map[netip.Addr]*publication{},
 	}
 	defer a.close()
 	t := time.NewTicker(cfg.Interval)
@@ -131,17 +159,26 @@ func (a *announcer) withdraw(addr netip.Addr, reason string) {
 // round queries once, drops announcements that no longer hold and adds
 // the missing ones.
 func (a *announcer) round(ctx context.Context) error {
-	claims, err := a.browse(ctx)
+	claims, err := a.browse(ctx, a.known())
 	if err != nil {
 		return err
 	}
+	for name := range a.shared {
+		a.shared[name]++
+		if _, ok := claims[name]; ok {
+			a.shared[name] = 0
+		}
+		if a.shared[name] >= forgetAfter {
+			delete(a.shared, name)
+		}
+	}
 	for name, c := range claims {
-		if len(c.ports) > 1 && !a.shared[name] {
-			a.shared[name] = true
+		if _, ok := a.shared[name]; !ok && len(c.ports) > 1 {
+			a.shared[name] = 0
 			a.log.Info("announce.shared_name", slog.String("name", name), slog.Int("ports", len(c.ports)))
 		}
 	}
-	if len(a.shared) == 0 {
+	if len(a.shared) == 0 && len(a.active) == 0 {
 		return nil
 	}
 	speakers, err := a.cfg.Speakers(ctx)
@@ -169,12 +206,44 @@ func (a *announcer) round(ctx context.Context) error {
 			}
 		}
 	}
+	shuffle(offers)
+	pctx, cancel := context.WithTimeout(ctx, probeTime)
+	defer cancel()
+	p := &prober{ctx: pctx, left: maxProbes, silent: map[netip.Addr]bool{}}
 	var errs []error
 	for _, o := range offers {
-		errs = append(errs, a.offer(ctx, speakers, o.port, o.txts))
+		if p.spent() {
+			a.log.Debug("announce.probes_spent", slog.Int("offers", len(offers)))
+			break
+		}
+		// Another name may have led to the speaker behind the port by now.
+		if !a.announced(o.port) {
+			errs = append(errs, a.offer(ctx, p, speakers, o.port, o.txts))
+		}
 	}
 	return errors.Join(errs...)
 }
+
+// known returns shared names to query first, at most half of maxQueries.
+func (a *announcer) known() []string {
+	names := slices.Collect(maps.Keys(a.shared))
+	shuffle(names)
+	return names[:min(len(names), maxQueries/2)]
+}
+
+// shuffle puts s in random order.
+func shuffle[T any](s []T) {
+	rand.Shuffle(len(s), func(i, j int) { s[i], s[j] = s[j], s[i] })
+}
+
+// prober bounds the requests that look for new speakers in one round.
+type prober struct {
+	ctx    context.Context
+	left   int
+	silent map[netip.Addr]bool // speakers that let a request time out
+}
+
+func (p *prober) spent() bool { return p.left <= 0 || p.ctx.Err() != nil }
 
 // announced reports whether a speaker is announced with the port. Two
 // speakers on the same port are not told apart here; the second one stays
@@ -222,18 +291,45 @@ func (a *announcer) check(ctx context.Context, claims map[string]*claim, speaker
 	}
 }
 
-// offer finds the speaker behind port and announces it.
-func (a *announcer) offer(ctx context.Context, speakers []netip.Addr, port uint16, txts [][]string) error {
-	for _, txt := range txts {
-		path, ok := cpath(txt)
-		if !ok {
-			continue
-		}
-		for _, ip := range speakers {
-			addr := netip.AddrPortFrom(ip, port)
-			room, err := a.info(ctx, addr, path)
-			if err != nil {
-				a.log.Debug("announce.probe", slog.String("addr", addr.String()), slog.String("err", err.Error()))
+// offer finds the speaker behind port and announces it. ctx is the one the
+// announcement lives in, p bounds the search. A TXT record that cannot be
+// announced does not keep the next one from being tried.
+func (a *announcer) offer(ctx context.Context, p *prober, speakers []netip.Addr, port uint16, txts [][]string) error {
+	speakers, txts = slices.Clone(speakers), slices.Clone(txts)
+	shuffle(speakers)
+	shuffle(txts)
+	var errs []error
+	for _, ip := range speakers {
+		addr := netip.AddrPortFrom(ip, port)
+		rooms := map[string]string{} // path → the speaker's answer, "" for none
+		for _, txt := range txts {
+			path, ok := cpath(txt)
+			if !ok || !printable(txt) {
+				continue
+			}
+			room, asked := rooms[path]
+			if !asked {
+				if p.spent() {
+					return errors.Join(errs...)
+				}
+				if p.silent[ip] {
+					break
+				}
+				p.left--
+				var err error
+				if room, err = a.info(p.ctx, addr, path); err != nil { //nolint:contextcheck // p.ctx is ctx with a deadline
+					a.log.Debug("announce.probe", slog.String("addr", addr.String()), slog.String("err", err.Error()))
+					if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+						p.silent[ip] = true
+						break
+					}
+					if oe := (*net.OpError)(nil); errors.As(err, &oe) && oe.Op == "dial" {
+						break // nothing listens there, whatever the path
+					}
+				}
+				rooms[path] = room
+			}
+			if room == "" {
 				continue
 			}
 			if _, ok := a.active[ip]; ok {
@@ -241,14 +337,21 @@ func (a *announcer) offer(ctx context.Context, speakers []netip.Addr, port uint1
 			}
 			stop, done, err := a.publish(ctx, addr, txt)
 			if err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 			a.active[ip] = &publication{room: room, addr: addr, path: path, stop: stop, done: done}
 			a.log.Info("announce.published", slog.String("room", room), slog.String("addr", addr.String()))
 			return nil
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// printable reports whether the TXT strings are free of control
+// characters; those cannot all be passed to avahi-publish.
+func printable(txt []string) bool {
+	return !slices.ContainsFunc(txt, func(s string) bool { return strings.ContainsFunc(s, unicode.IsControl) })
 }
 
 // cpath returns the CPath entry of a TXT record.
@@ -291,8 +394,9 @@ func getInfo(ctx context.Context, hc *http.Client, addr netip.AddrPort, path str
 // browse asks for the Spotify Connect services and collects who claims
 // which instance name. It queries from port 5353, next to avahi-daemon:
 // measured 2026-12-28, the speakers' replies did not arrive at a query
-// from another port.
-func browse(ctx context.Context) (map[string]*claim, error) {
+// from another port. The names in known are queried at once, others when
+// somebody answers for them.
+func browse(ctx context.Context, known []string) (map[string]*claim, error) {
 	conn, err := net.ListenMulticastUDP("udp4", nil, group)
 	if err != nil {
 		return nil, err
@@ -307,6 +411,15 @@ func browse(ctx context.Context) (map[string]*claim, error) {
 	}
 	claims := map[string]*claim{}
 	asked := map[string]bool{}
+	ask := func(names []string) {
+		for _, name := range names {
+			labels := append([]string{name}, service...)
+			if _, err := conn.WriteToUDP(buildQuery(question{labels, typeSRV}, question{labels, typeTXT}), group); err != nil {
+				return // keep the answers already here; a closed socket ends the loop below
+			}
+		}
+	}
+	ask(unasked(asked, known))
 	buf := make([]byte, 9000)
 	for {
 		n, _, err := conn.ReadFromUDP(buf)
@@ -320,23 +433,32 @@ func browse(ctx context.Context) (map[string]*claim, error) {
 		if err != nil {
 			continue // someone else's broken packet
 		}
-		for _, name := range collect(claims, recs) {
-			if asked[name] {
-				continue
-			}
-			asked[name] = true
-			labels := append([]string{name}, service...)
-			if _, err := conn.WriteToUDP(buildQuery(question{labels, typeSRV}, question{labels, typeTXT}), group); err != nil {
-				return nil, err
-			}
-		}
+		ask(unasked(asked, collect(claims, recs)))
 	}
 }
 
-// collect adds the records to claims and returns the instance names met.
+// unasked returns those of names not queried yet in this round, as long as
+// maxQueries allows, and records them in asked.
+func unasked(asked map[string]bool, names []string) []string {
+	var out []string
+	for _, name := range names {
+		if !asked[name] && len(asked) < maxQueries {
+			asked[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// collect adds a packet's records to claims, within the limits above, and
+// returns the names it kept, each once.
 func collect(claims map[string]*claim, recs []record) []string {
 	var names []string
+	left := maxPerPacket
 	for _, r := range recs {
+		if left <= 0 {
+			break
+		}
 		labels := r.labels
 		if r.typ == typePTR {
 			labels = r.target
@@ -345,24 +467,53 @@ func collect(claims map[string]*claim, recs []record) []string {
 		if !ok {
 			continue
 		}
-		names = append(names, name)
 		c := claims[name]
 		if c == nil {
+			if len(claims) >= maxNames {
+				dropOne(claims)
+			}
 			c = &claim{}
 			claims[name] = c
+			left--
+		}
+		if !slices.Contains(names, name) {
+			names = append(names, name)
 		}
 		switch r.typ {
 		case typeSRV:
 			if !slices.Contains(c.ports, r.port) {
-				c.ports = append(c.ports, r.port)
+				c.ports = keep(c.ports, r.port, maxPorts)
+				left--
 			}
 		case typeTXT:
 			if !slices.ContainsFunc(c.txts, func(t []string) bool { return slices.Equal(t, r.txt) }) {
-				c.txts = append(c.txts, r.txt)
+				c.txts = keep(c.txts, r.txt, maxTXTs)
+				left--
 			}
 		}
 	}
 	return names
+}
+
+// keep adds v to s, in place of a random element once s holds most.
+func keep[T any](s []T, v T, most int) []T {
+	if len(s) < most {
+		return append(s, v)
+	}
+	s[rand.IntN(len(s))] = v //nolint:gosec // spreads load, protects no secret
+	return s
+}
+
+// dropOne removes a random name.
+func dropOne(claims map[string]*claim) {
+	n := rand.IntN(len(claims)) //nolint:gosec // as in keep
+	for name := range claims {
+		if n == 0 {
+			delete(claims, name)
+			return
+		}
+		n--
+	}
 }
 
 // avahiPublish announces addr under a name made from its IP address: one

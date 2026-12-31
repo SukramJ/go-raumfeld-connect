@@ -40,8 +40,8 @@ func newBench(services map[netip.AddrPort]string, claims map[string]*claim) *ben
 	b := &bench{services: services, claims: claims, running: map[netip.AddrPort]chan struct{}{}, speakers: []netip.Addr{ipA, ipB}}
 	b.announcer = &announcer{
 		cfg: Config{Speakers: func(context.Context) ([]netip.Addr, error) { return b.speakers, nil }},
-		log: slog.New(slog.DiscardHandler), shared: map[string]bool{}, active: map[netip.Addr]*publication{},
-		browse: func(context.Context) (map[string]*claim, error) { return b.claims, nil },
+		log: slog.New(slog.DiscardHandler), shared: map[string]int{}, active: map[netip.Addr]*publication{},
+		browse: func(context.Context, []string) (map[string]*claim, error) { return b.claims, nil },
 		info: func(_ context.Context, addr netip.AddrPort, path string) (string, error) {
 			if name, ok := b.services[addr]; ok && path == "/zc" {
 				return name, nil

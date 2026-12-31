@@ -106,8 +106,8 @@ tests.
 
 | # | Slice | Files | Lines | Topics | Last audit |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Stream server, receivers and zone takeover: what a device on the network can send or fetch | `internal/stream/`, `internal/airplay/`, `internal/spotify/`, `cmd/raumfeld-connect/` | 2,732 | A, B, C, D, E, F, G, I, J | 2026-12-31, 7769ad9 |
-| 2 | mDNS announcer: packets from anyone, probes and announcements that follow from them | `internal/announce/` | 720 | D, E, F, H, J | 2026-12-31, 7769ad9 |
+| 1 | Stream server, receivers and zone takeover: what a device on the network can send or fetch | `internal/stream/`, `internal/airplay/`, `internal/spotify/`, `cmd/raumfeld-connect/` | 2,751 | A, B, C, D, E, F, G, I, J | 2026-12-31, 7769ad9 |
+| 2 | mDNS announcer: packets from anyone, probes and announcements that follow from them | `internal/announce/` | 739 | D, E, F, H, J | 2026-12-31, 7769ad9 |
 | 3 | Answers of the Raumfeld host and the renderers | `internal/host/`, `internal/upnp/`, `internal/zone/`; the caller `cmd/raumfeld-connect/play.go` is counted in slice 1 | 799 | D, E, F, H, I | 2026-12-31, 7769ad9 |
 | 4 | Delivery: pipeline, release, installer, systemd unit | `.github/`, `script/`, `Makefile`, `.githooks/`, `.golangci.yaml` | about 1,300 | F, G, K | 2026-12-31, 7769ad9 |
 

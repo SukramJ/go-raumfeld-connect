@@ -23,8 +23,8 @@
 - A client that stopped reading a room's stream kept the next one waiting
   without a limit. It now loses the stream after 0.5 s at most; until
   somebody else asks for the stream, it may stay as long as it likes.
-- The stream server closes connections without a request after 30 s and
-  keeps 128 at most. A request that waits for the stream ends when its
+- The stream server closes a new connection without a request after 5 s, as
+  before, and a kept-alive one after 30 s, and keeps 128 at most. A request that waits for the stream ends when its
   client leaves.
 - `--spotify-announce` limits what one round takes in, asks and probes, so
   that a network with many or wrong mDNS records does not hold it up.

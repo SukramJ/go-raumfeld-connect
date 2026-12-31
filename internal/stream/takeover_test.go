@@ -171,3 +171,36 @@ func TestHandlerWaitingRequestEndsWithItsClient(t *testing.T) {
 	<-first
 	<-waiting
 }
+
+// The deadline of a lost stream does not reach later requests of any kind
+// on the same connection.
+func TestConnectionServesOtherRequestsAfterTakeover(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{http.MethodHead, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(NewHandler(NewTone(440, 0.1, 0), slog.New(slog.DiscardHandler)))
+			t.Cleanup(srv.Close)
+			first := request(t, srv.Listener.Addr().String(), http.MethodGet)
+			br := bufio.NewReader(first)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request(t, srv.Listener.Addr().String(), http.MethodGet)
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			time.Sleep(time.Second)
+
+			send(t, first, method)
+			_ = first.SetReadDeadline(time.Now().Add(5 * time.Second))
+			resp, err = http.ReadResponse(br, &http.Request{Method: method})
+			if err != nil {
+				t.Fatalf("%s on the connection: %v", method, err)
+			}
+			_ = resp.Body.Close()
+		})
+	}
+}

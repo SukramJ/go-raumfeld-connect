@@ -71,7 +71,7 @@ const takeoverGrace = 500 * time.Millisecond
 // over: the previous one is cancelled, so a renderer that re-fetches does
 // not split the audio between two connections. A client that stops reading
 // keeps its connection until then, however long that takes: a paused zone
-// fetches the URL again only on the next Play (measured 2026-12-28), and
+// fetches the URL again on the next Play (measured 2026-12-28), and
 // how long it keeps the old connection until then is not measured.
 type Handler struct {
 	src Source
@@ -99,17 +99,33 @@ func NewHandler(src Source, log *slog.Logger) *Handler {
 func (h *Handler) enter(c *client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.cur != nil {
-		h.cur.cancel()
-		if err := h.cur.rc.SetWriteDeadline(time.Now().Add(takeoverGrace)); err != nil {
-			h.log.Warn("stream.takeover", slog.String("err", err.Error()))
-		}
-	}
+	h.stopCurrent()
 	h.cur = c
 }
 
-// leave must run before c's request ends: its connection may then serve
-// another one, which must not get the deadline.
+// End ends the current client's stream. It is for a Handler whose Source
+// is replaced by another one.
+func (h *Handler) End() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopCurrent()
+}
+
+// stopCurrent needs h.mu.
+func (h *Handler) stopCurrent() {
+	if h.cur == nil {
+		return
+	}
+	h.cur.cancel()
+	if err := h.cur.rc.SetWriteDeadline(time.Now().Add(takeoverGrace)); err != nil {
+		h.log.Warn("stream.takeover", slog.String("err", err.Error()))
+	}
+	h.cur = nil
+}
+
+// leave must run before c's request ends: net/http clears the write
+// deadline between two requests of a connection, and one set after that
+// would hit the next request.
 func (h *Handler) leave(c *client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -134,10 +150,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	c := &client{cancel: cancel, rc: http.NewResponseController(w)}
-	// An earlier request on this connection may have left a deadline.
-	if err := c.rc.SetWriteDeadline(time.Time{}); err != nil {
-		h.log.Debug("stream.deadline", slog.String("err", err.Error()))
-	}
 	h.enter(c)
 	defer h.leave(c)
 	// The source is read by one client at a time: wait until the previous

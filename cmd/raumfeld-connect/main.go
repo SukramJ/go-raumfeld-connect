@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -211,11 +212,12 @@ func valueOr[T any](v T, err error) string {
 	return fmt.Sprint(v)
 }
 
-// splitRooms splits a comma-separated room list, dropping blanks.
+// splitRooms splits a comma-separated room list, dropping blanks and
+// repeated names.
 func splitRooms(s string) []string {
 	var rooms []string
 	for r := range strings.SplitSeq(s, ",") {
-		if r = strings.TrimSpace(r); r != "" {
+		if r = strings.TrimSpace(r); r != "" && !slices.Contains(rooms, r) {
 			rooms = append(rooms, r)
 		}
 	}

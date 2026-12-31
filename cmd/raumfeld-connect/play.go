@@ -21,6 +21,7 @@ import (
 
 type playOptions struct {
 	host      string
+	hostPort  int // API port of host, default host.DefaultPort
 	room      string
 	duration  time.Duration
 	port      int
@@ -48,7 +49,11 @@ type target struct {
 // the bridge runs.
 func resolve(ctx context.Context, log *slog.Logger, o playOptions) (*target, error) {
 	hc := &http.Client{Timeout: 5 * time.Second}
-	c, err := host.New("http://"+net.JoinHostPort(o.host, strconv.Itoa(host.DefaultPort)), hc)
+	hostPort := o.hostPort
+	if hostPort == 0 {
+		hostPort = host.DefaultPort
+	}
+	c, err := host.New("http://"+net.JoinHostPort(o.host, strconv.Itoa(hostPort)), hc)
 	if err != nil {
 		return nil, err
 	}

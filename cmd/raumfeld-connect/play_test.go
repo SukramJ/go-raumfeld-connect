@@ -127,7 +127,7 @@ func TestBridgeGivesUpZoneThatDoesNotResume(t *testing.T) {
 			UDN: "z", Transport: svc(upnp.ServiceAVTransport), Rendering: svc(upnp.ServiceRenderingControl),
 		}},
 	}
-	b.owners.acquire("z", "A")
+	b.owners.acquire("z", b.id())
 	b.resume(t.Context())
 	if _, _, ok := b.owners.acquire("z", "B"); b.t != nil || !ok {
 		t.Errorf("zone kept after a failed resume (t = %v, free = %v)", b.t, ok)

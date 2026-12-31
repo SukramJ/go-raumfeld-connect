@@ -6,16 +6,17 @@ package main
 import "sync"
 
 // zoneOwners lets one bridge at a time play to a zone. Rooms grouped in one
-// zone share its renderer, so a second receiver of that zone must not take
-// it over; it waits. When the owner's session ends while another room
-// waits, the zone is handed over as it is, with the state saved before the
-// first takeover, instead of being restored and taken over again: restore
-// followed at once by a takeover left the zone TRANSITIONING (measured
-// 2026-10-15).
+// zone share its renderer, and a room can be offered over AirPlay and
+// Spotify, so a second receiver of that zone must not take it over; it
+// waits. Owners and waiters are therefore receivers (bridge.id), not rooms.
+// When the owner's session ends while another receiver waits, the zone is
+// handed over as it is, with the state saved before the first takeover,
+// instead of being restored and taken over again: restore followed at once
+// by a takeover left the zone TRANSITIONING (measured 2026-10-15).
 type zoneOwners struct {
 	mu      sync.Mutex
-	owner   map[string]string          // zone UDN → room playing to it
-	waiting map[string]map[string]bool // zone UDN → rooms waiting for it
+	owner   map[string]string          // zone UDN → receiver playing to it
+	waiting map[string]map[string]bool // zone UDN → receivers waiting for it
 	handed  map[string]*handoff        // zone UDN → state left by the last owner
 	changed chan struct{}              // closed and replaced when a zone frees up
 }
@@ -35,38 +36,38 @@ func newZoneOwners() *zoneOwners {
 	}
 }
 
-// acquire claims the zone for room. It fails with the current owner when
-// another room holds it; otherwise it returns the state handed over by the
+// acquire claims the zone for rcv. It fails with the current owner when
+// another receiver holds it; otherwise it returns the state handed over by the
 // previous owner, if any.
-func (z *zoneOwners) acquire(zoneUDN, room string) (owner string, ho *handoff, ok bool) {
+func (z *zoneOwners) acquire(zoneUDN, rcv string) (owner string, ho *handoff, ok bool) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if o, held := z.owner[zoneUDN]; held && o != room {
+	if o, held := z.owner[zoneUDN]; held && o != rcv {
 		return o, nil, false
 	}
-	z.owner[zoneUDN] = room
-	delete(z.waiting[zoneUDN], room)
+	z.owner[zoneUDN] = rcv
+	delete(z.waiting[zoneUDN], rcv)
 	ho = z.handed[zoneUDN]
 	delete(z.handed, zoneUDN)
-	return room, ho, true
+	return rcv, ho, true
 }
 
-// wait records that room waits for the zone.
-func (z *zoneOwners) wait(zoneUDN, room string) {
+// wait records that rcv waits for the zone.
+func (z *zoneOwners) wait(zoneUDN, rcv string) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	if z.waiting[zoneUDN] == nil {
 		z.waiting[zoneUDN] = map[string]bool{}
 	}
-	z.waiting[zoneUDN][room] = true
+	z.waiting[zoneUDN][rcv] = true
 }
 
-// handOff passes room's zone to a waiting room and reports whether it did;
-// if nobody waits, room keeps the zone and must restore and release it.
-func (z *zoneOwners) handOff(zoneUDN, room string, ho *handoff) bool {
+// handOff passes rcv's zone to a waiting receiver and reports whether it did;
+// if nobody waits, rcv keeps the zone and must restore and release it.
+func (z *zoneOwners) handOff(zoneUDN, rcv string, ho *handoff) bool {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if z.owner[zoneUDN] != room || len(z.waiting[zoneUDN]) == 0 {
+	if z.owner[zoneUDN] != rcv || len(z.waiting[zoneUDN]) == 0 {
 		return false
 	}
 	delete(z.owner, zoneUDN)
@@ -75,29 +76,29 @@ func (z *zoneOwners) handOff(zoneUDN, room string, ho *handoff) bool {
 	return true
 }
 
-// release gives the zone up if room holds it.
-func (z *zoneOwners) release(zoneUDN, room string) {
+// release gives the zone up if rcv holds it.
+func (z *zoneOwners) release(zoneUDN, rcv string) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if z.owner[zoneUDN] != room {
+	if z.owner[zoneUDN] != rcv {
 		return
 	}
 	delete(z.owner, zoneUDN)
 	z.wake()
 }
 
-// unwait drops room from every wait list. A zone handed over that now has
+// unwait drops rcv from every wait list. A zone handed over that now has
 // neither owner nor waiter is returned: the caller must restore it.
-func (z *zoneOwners) unwait(room string) []*handoff {
+func (z *zoneOwners) unwait(rcv string) []*handoff {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	var orphans []*handoff
-	for zoneUDN, rooms := range z.waiting {
-		if !rooms[room] {
+	for zoneUDN, waiting := range z.waiting {
+		if !waiting[rcv] {
 			continue
 		}
-		delete(rooms, room)
-		if _, owned := z.owner[zoneUDN]; !owned && len(rooms) == 0 && z.handed[zoneUDN] != nil {
+		delete(waiting, rcv)
+		if _, owned := z.owner[zoneUDN]; !owned && len(waiting) == 0 && z.handed[zoneUDN] != nil {
 			orphans = append(orphans, z.handed[zoneUDN])
 			delete(z.handed, zoneUDN)
 		}

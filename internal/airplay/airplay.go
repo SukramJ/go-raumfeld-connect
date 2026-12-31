@@ -94,6 +94,7 @@ type Receiver struct {
 
 	ln   net.Listener // hook socket, nil without Config.Hook
 	cmd  *exec.Cmd
+	ctx  context.Context // Start's: once it is cancelled, the end is wanted
 	dir  string
 	done chan struct{} // closed when stderr is drained
 }
@@ -163,6 +164,7 @@ func Start(ctx context.Context, c Config, log *slog.Logger) (*Receiver, error) {
 		Events: events,
 		ln:     ln,
 		cmd:    cmd,
+		ctx:    ctx,
 		dir:    dir,
 		done:   make(chan struct{}),
 	}
@@ -170,14 +172,20 @@ func Start(ctx context.Context, c Config, log *slog.Logger) (*Receiver, error) {
 	return r, nil
 }
 
-// Wait waits for shairport-sync to exit and removes its config.
+// Wait waits for shairport-sync to exit and removes its config. It
+// returns nil only for an end that Start's ctx asked for.
 func (r *Receiver) Wait() error {
 	<-r.done
 	err := r.cmd.Wait()
 	closeListener(r.ln)
 	_ = os.RemoveAll(r.dir)
 	var ee *exec.ExitError
-	if errors.Is(err, context.Canceled) || errors.As(err, &ee) && !ee.Exited() {
+	switch {
+	case r.ctx.Err() == nil && err == nil:
+		return errors.New("shairport-sync ended by itself")
+	case r.ctx.Err() == nil:
+		return fmt.Errorf("shairport-sync ended by itself: %w", err)
+	case errors.Is(err, context.Canceled) || errors.As(err, &ee) && !ee.Exited():
 		return nil // stopped by the SIGTERM from ctx
 	}
 	return err
@@ -187,9 +195,15 @@ func (r *Receiver) Wait() error {
 // rest at Debug.
 func (r *Receiver) logStderr(stderr io.Reader, log *slog.Logger) {
 	defer close(r.done)
-	sc := bufio.NewScanner(stderr)
-	for sc.Scan() {
-		line := sessionLine(sc.Text())
+	br := bufio.NewReaderSize(stderr, 64<<10)
+	for {
+		// A longer line comes in pieces. Reading must go on to the end: the
+		// process blocks once the pipe is full.
+		b, _, err := br.ReadLine()
+		if err != nil {
+			return
+		}
+		line := sessionLine(string(b))
 		// "fail to set player volume … Principal conn is NULL" repeats for
 		// every volume step outside a session and is noise here.
 		if strings.Contains(line, "Connection ") && !strings.Contains(line, "fail to set player volume") {
@@ -242,12 +256,24 @@ func parseEvent(line string) (Event, error) {
 	return Event{}, fmt.Errorf("hook event %q", line)
 }
 
+// acceptPause lies between a failed Accept and the next one.
+const acceptPause = time.Second
+
 // acceptEvents reads one event per hook connection into events.
 func acceptEvents(ctx context.Context, ln net.Listener, events chan<- Event, log *slog.Logger) {
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			return // listener closed
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil { // out of descriptors, for one: that may pass
+			log.Warn("airplay.hook", slog.String("err", err.Error()))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(acceptPause):
+			}
+			continue
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		line, err := bufio.NewReader(conn).ReadString('\n')

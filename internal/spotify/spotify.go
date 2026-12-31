@@ -80,6 +80,7 @@ type Receiver struct {
 	gain *gain
 	ln   net.Listener // hook socket, nil without Config.Hook
 	cmd  *exec.Cmd
+	ctx  context.Context // Start's: once it is cancelled, the end is wanted
 	dir  string
 	done chan struct{} // closed when stderr is drained
 }
@@ -150,6 +151,7 @@ func Start(ctx context.Context, c Config, log *slog.Logger) (*Receiver, error) {
 		gain:   g,
 		ln:     ln,
 		cmd:    cmd,
+		ctx:    ctx,
 		dir:    dir,
 		done:   make(chan struct{}),
 	}
@@ -157,7 +159,8 @@ func Start(ctx context.Context, c Config, log *slog.Logger) (*Receiver, error) {
 	return r, nil
 }
 
-// Wait waits for librespot to exit and removes its files.
+// Wait waits for librespot to exit and removes its files. It
+// returns nil only for an end that Start's ctx asked for.
 func (r *Receiver) Wait() error {
 	<-r.done
 	err := r.cmd.Wait()
@@ -166,7 +169,12 @@ func (r *Receiver) Wait() error {
 	}
 	_ = os.RemoveAll(r.dir)
 	var ee *exec.ExitError
-	if errors.Is(err, context.Canceled) || errors.As(err, &ee) && !ee.Exited() {
+	switch {
+	case r.ctx.Err() == nil && err == nil:
+		return errors.New("librespot ended by itself")
+	case r.ctx.Err() == nil:
+		return fmt.Errorf("librespot ended by itself: %w", err)
+	case errors.Is(err, context.Canceled) || errors.As(err, &ee) && !ee.Exited():
 		return nil // stopped by the SIGTERM from ctx
 	}
 	return err
@@ -176,9 +184,15 @@ func (r *Receiver) Wait() error {
 // rest at Debug.
 func (r *Receiver) logStderr(stderr io.Reader, log *slog.Logger) {
 	defer close(r.done)
-	sc := bufio.NewScanner(stderr)
-	for sc.Scan() {
-		line := sc.Text()
+	br := bufio.NewReaderSize(stderr, 64<<10)
+	for {
+		// A longer line comes in pieces. Reading must go on to the end: the
+		// process blocks once the pipe is full.
+		b, _, err := br.ReadLine()
+		if err != nil {
+			return
+		}
+		line := string(b)
 		if strings.Contains(line, " WARN ") || strings.Contains(line, " ERROR ") {
 			log.Warn("spotify.log", slog.String("msg", line))
 		} else {
@@ -273,12 +287,24 @@ func SendEvent(ctx context.Context, sock string, env func(string) string) error 
 	return err
 }
 
+// acceptPause lies between a failed Accept and the next one.
+const acceptPause = time.Second
+
 // acceptEvents reads one event per hook connection into raw.
 func acceptEvents(ctx context.Context, ln net.Listener, raw chan<- rawEvent, log *slog.Logger) {
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			return // listener closed
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil { // out of descriptors, for one: that may pass
+			log.Warn("spotify.hook", slog.String("err", err.Error()))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(acceptPause):
+			}
+			continue
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		line, err := bufio.NewReader(conn).ReadString('\n')

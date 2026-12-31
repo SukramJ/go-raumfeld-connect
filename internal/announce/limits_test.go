@@ -209,3 +209,25 @@ func TestUnreachableSpeakerIsAskedOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedNamesAreQueriedFirst(t *testing.T) {
+	t.Parallel()
+	b := newBench(nil, oneS(1001, 1002))
+	var known []string
+	b.browse = func(_ context.Context, names []string) (map[string]*claim, error) {
+		known = names
+		return b.claims, nil
+	}
+	b.step(t)
+	b.step(t)
+	if !slices.Equal(known, []string{"one-s"}) {
+		t.Errorf("queried first: %q, want one-s", known)
+	}
+	for i := range 1000 {
+		b.shared[fmt.Sprint(i)] = 0
+	}
+	b.step(t)
+	if len(known) == 0 || len(known) >= maxQueries {
+		t.Errorf("%d names are queried first, want some of %d queries left for new names", len(known), maxQueries)
+	}
+}

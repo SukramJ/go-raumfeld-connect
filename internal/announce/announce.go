@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -56,9 +57,15 @@ const (
 )
 
 // Any device can answer an mDNS query, so what one round takes in and does
-// is bounded. Where there is more than fits, chance decides, anew in every
-// round: records of other devices delay finding a speaker, but do not
-// prevent it.
+// is bounded. Where there is more than fits:
+//   - names, ports and TXT records: a new one replaces a random one;
+//   - one packet: its first maxPerPacket new entries count;
+//   - queries: up to half go to shared names, picked at random, the rest to
+//     new names in the order they come in;
+//   - probes: ports, speakers and TXT records are tried in random order.
+//
+// So a speaker whose records are kept is found sooner or later. A flood of
+// records in every round can still crowd it out.
 const (
 	maxNames     = 256 // instance names kept
 	maxPorts     = 64  // ports kept per name
@@ -97,7 +104,7 @@ type publication struct {
 type announcer struct {
 	cfg     Config
 	log     *slog.Logger
-	browse  func(context.Context) (map[string]*claim, error)
+	browse  func(ctx context.Context, known []string) (map[string]*claim, error)
 	info    func(ctx context.Context, addr netip.AddrPort, path string) (string, error)
 	publish func(ctx context.Context, addr netip.AddrPort, txt []string) (func(), <-chan struct{}, error)
 
@@ -152,7 +159,7 @@ func (a *announcer) withdraw(addr netip.Addr, reason string) {
 // round queries once, drops announcements that no longer hold and adds
 // the missing ones.
 func (a *announcer) round(ctx context.Context) error {
-	claims, err := a.browse(ctx)
+	claims, err := a.browse(ctx, a.known())
 	if err != nil {
 		return err
 	}
@@ -215,6 +222,13 @@ func (a *announcer) round(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// known returns shared names to query first, at most half of maxQueries.
+func (a *announcer) known() []string {
+	names := slices.Collect(maps.Keys(a.shared))
+	shuffle(names)
+	return names[:min(len(names), maxQueries/2)]
 }
 
 // shuffle puts s in random order.
@@ -380,8 +394,9 @@ func getInfo(ctx context.Context, hc *http.Client, addr netip.AddrPort, path str
 // browse asks for the Spotify Connect services and collects who claims
 // which instance name. It queries from port 5353, next to avahi-daemon:
 // measured 2026-12-28, the speakers' replies did not arrive at a query
-// from another port.
-func browse(ctx context.Context) (map[string]*claim, error) {
+// from another port. The names in known are queried at once, others when
+// somebody answers for them.
+func browse(ctx context.Context, known []string) (map[string]*claim, error) {
 	conn, err := net.ListenMulticastUDP("udp4", nil, group)
 	if err != nil {
 		return nil, err
@@ -396,6 +411,15 @@ func browse(ctx context.Context) (map[string]*claim, error) {
 	}
 	claims := map[string]*claim{}
 	asked := map[string]bool{}
+	ask := func(names []string) {
+		for _, name := range names {
+			labels := append([]string{name}, service...)
+			if _, err := conn.WriteToUDP(buildQuery(question{labels, typeSRV}, question{labels, typeTXT}), group); err != nil {
+				return // keep the answers already here; a closed socket ends the loop below
+			}
+		}
+	}
+	ask(unasked(asked, known))
 	buf := make([]byte, 9000)
 	for {
 		n, _, err := conn.ReadFromUDP(buf)
@@ -409,12 +433,7 @@ func browse(ctx context.Context) (map[string]*claim, error) {
 		if err != nil {
 			continue // someone else's broken packet
 		}
-		for _, name := range unasked(asked, collect(claims, recs)) {
-			labels := append([]string{name}, service...)
-			if _, err := conn.WriteToUDP(buildQuery(question{labels, typeSRV}, question{labels, typeTXT}), group); err != nil {
-				break // keep the answers already here; a closed socket ends the loop above
-			}
-		}
+		ask(unasked(asked, collect(claims, recs)))
 	}
 }
 

@@ -112,6 +112,8 @@ type announcer struct {
 	// number of rounds since somebody last answered for them.
 	shared map[string]int
 	active map[netip.Addr]*publication
+	// speakers is the host's last answer.
+	speakers []netip.Addr
 }
 
 // Run announces until ctx ends. Failures of a round are logged and the
@@ -181,10 +183,13 @@ func (a *announcer) round(ctx context.Context) error {
 	if len(a.shared) == 0 && len(a.active) == 0 {
 		return nil
 	}
-	speakers, err := a.cfg.Speakers(ctx)
-	if err != nil {
-		return err
+	speakers, hostErr := a.cfg.Speakers(ctx)
+	if hostErr != nil {
+		// Whether their Spotify service works without the host is not
+		// measured; it is asked below. Go on with the host's last answer.
+		speakers = a.speakers
 	}
+	a.speakers = speakers
 	a.check(ctx, claims, speakers)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -210,7 +215,7 @@ func (a *announcer) round(ctx context.Context) error {
 	pctx, cancel := context.WithTimeout(ctx, probeTime)
 	defer cancel()
 	p := &prober{ctx: pctx, left: maxProbes, silent: map[netip.Addr]bool{}}
-	var errs []error
+	errs := []error{hostErr}
 	for _, o := range offers {
 		if p.spent() {
 			a.log.Debug("announce.probes_spent", slog.Int("offers", len(offers)))

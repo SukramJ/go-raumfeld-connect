@@ -4,12 +4,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -29,7 +32,20 @@ type playOptions struct {
 	volume    int    // -1 = leave unchanged
 	path      string // stream path on port, default /stream.wav
 	formZone  bool   // put a room that is in no zone into a zone of its own
+
+	pause   time.Duration // between two looks at a zone and two tries, default retryDelay
+	restore time.Duration // to put a zone back, default restoreTime
 }
+
+const (
+	// retryDelay lies between a failed takeover and the next one, and
+	// between two looks at a zone that plays our stream.
+	retryDelay  = 5 * time.Second
+	restoreTime = 10 * time.Second
+)
+
+func (o playOptions) retryPause() time.Duration     { return cmp.Or(o.pause, retryDelay) }
+func (o playOptions) restoreTimeout() time.Duration { return cmp.Or(o.restore, restoreTime) }
 
 // target is a room's zone and the address its renderer fetches our stream
 // from.
@@ -72,6 +88,9 @@ func resolve(ctx context.Context, log *slog.Logger, o playOptions) (*target, err
 	addr := o.advertise
 	if addr == "" {
 		if addr, err = localAddrTowards(ctx, o.host); err != nil {
+			if formed != nil {
+				unformZone(ctx, c, *formed, log)
+			}
 			return nil, err
 		}
 	}
@@ -79,14 +98,20 @@ func resolve(ctx context.Context, log *slog.Logger, o playOptions) (*target, err
 	if path == "" {
 		path = "/stream.wav"
 	}
-	url := fmt.Sprintf("http://%s%s", net.JoinHostPort(addr, strconv.Itoa(o.port)), path)
-	return &target{hc: hc, host: c, zone: z, url: url, formed: formed}, nil
+	streamURL := fmt.Sprintf("http://%s%s", net.JoinHostPort(addr, strconv.Itoa(o.port)), path)
+	return &target{hc: hc, host: c, zone: z, url: streamURL, formed: formed}, nil
 }
 
 // formZone puts the room into a zone of its own and waits until getZones
-// and listDevices show its zone renderer.
-func formZone(ctx context.Context, c *host.Client, hc *http.Client, room host.Room, log *slog.Logger) (*zone.Zone, error) {
+// and listDevices show its zone renderer. If that fails, the room leaves the
+// zone again.
+func formZone(ctx context.Context, c *host.Client, hc *http.Client, room host.Room, log *slog.Logger) (z *zone.Zone, err error) {
 	start := time.Now()
+	defer func() {
+		if err != nil {
+			unformZone(ctx, c, room, log)
+		}
+	}()
 	if err := c.ConnectRoomToNewZone(ctx, room.UDN); err != nil {
 		return nil, err
 	}
@@ -107,12 +132,54 @@ func formZone(ctx context.Context, c *host.Client, hc *http.Client, room host.Ro
 	}
 }
 
+// unformZone takes the room out of the zone formed for it, even when ctx is
+// already cancelled.
+func unformZone(ctx context.Context, c *host.Client, room host.Room, log *slog.Logger) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := c.DropRoom(dctx, room.UDN)
+	log.Info("play.zone_dropped", slog.String("room", room.Name), slog.Any("err", err))
+}
+
 // saved is a zone's state before we took it over.
 type saved struct {
 	media  upnp.MediaInfo
 	volume int
 	power  string
+
+	// For putting it back without the target that took the zone over.
+	key    string // names the room, see stateKey
+	room   string
+	formed bool // as target.formed != nil
+	woken  bool // as target.woken
+
+	// own are the sources that are our stream: the address we set, and what
+	// the renderer showed while it played it. That both are equal is not
+	// measured.
+	own []string
+	// former is set while the zone may still or again show its former source:
+	// before we have set ours, and when a later step of restore has failed.
+	former bool
+	tries  int // of putting it back that the renderer answered
 }
+
+func (s *saved) owns(uri string) bool { return slices.Contains(s.own, uri) }
+
+// foreign reports whether uri, in the transport state given, is a source
+// somebody else chose while the zone was ours. No source at all is none, and
+// neither is the former one, unless somebody plays it.
+func (s *saved) foreign(uri, state string) bool {
+	switch uri {
+	case "":
+		return false
+	case s.media.CurrentURI:
+		return !s.former && !s.owns(uri) && runs(state)
+	}
+	return !s.owns(uri)
+}
+
+// runs reports whether a zone in this transport state plays or is about to.
+func runs(state string) bool { return state == "PLAYING" || state == "TRANSITIONING" }
 
 func (t *target) save(ctx context.Context, log *slog.Logger) (*saved, error) {
 	media, err := upnp.GetMediaInfo(ctx, t.hc, t.zone.Transport)
@@ -140,15 +207,56 @@ func (t *target) save(ctx context.Context, log *slog.Logger) (*saved, error) {
 	return s, nil
 }
 
-// restore puts back URI, metadata, volume and standby, even when ctx is
-// already cancelled.
-func (t *target) restore(ctx context.Context, log *slog.Logger, s *saved) {
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	errs := []error{
-		upnp.SetAVTransportURI(rctx, t.hc, t.zone.Transport, s.media.CurrentURI, s.media.CurrentURIMetaData),
-		upnp.Stop(rctx, t.hc, t.zone.Transport),
-		upnp.SetVolume(rctx, t.hc, t.zone.Rendering, s.volume),
+// restoreContext is what a zone is put back in: also when ctx has ended.
+func (o playOptions) restoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), o.restoreTimeout())
+}
+
+// restore puts back URI, metadata, volume and standby. It leaves a zone
+// alone for which somebody chose another source meanwhile. It returns an
+// error if a step failed and is worth another try; what the renderer refuses
+// with a UPnP error is logged only.
+func (t *target) restore(ctx context.Context, log *slog.Logger, s *saved) error {
+	uri, state, err := t.now(ctx)
+	if final(err) != nil {
+		return err
+	}
+	s.tries++
+	if err == nil && s.foreign(uri, state) {
+		log.Info("play.left_alone", slog.String("room", t.zone.Room.Name), slog.String("reason", "another source was chosen"))
+		return nil
+	}
+	var refused []error
+	for _, step := range t.restoreSteps(ctx, s) {
+		err := step()
+		if final(err) != nil {
+			return err
+		}
+		if err != nil {
+			refused = append(refused, err)
+		}
+		s.former = true // from the first step on, which is the source
+	}
+	log.Info("play.restored", slog.Any("err", errors.Join(refused...)))
+	return nil
+}
+
+// final drops an error that is the renderer's own answer.
+func final(err error) error {
+	var refused *upnp.Error
+	if errors.As(err, &refused) {
+		return nil
+	}
+	return err
+}
+
+func (t *target) restoreSteps(ctx context.Context, s *saved) []func() error {
+	steps := []func() error{
+		func() error {
+			return upnp.SetAVTransportURI(ctx, t.hc, t.zone.Transport, s.media.CurrentURI, s.media.CurrentURIMetaData)
+		},
+		func() error { return upnp.Stop(ctx, t.hc, t.zone.Transport) },
+		func() error { return upnp.SetVolume(ctx, t.hc, t.zone.Rendering, s.volume) },
 	}
 	power := s.power
 	if power == "" && t.woken {
@@ -156,16 +264,46 @@ func (t *target) restore(ctx context.Context, log *slog.Logger, s *saved) {
 	}
 	switch power {
 	case "AUTOMATIC_STANDBY":
-		errs = append(errs, upnp.EnterAutomaticStandby(rctx, t.hc, t.zone.Transport, t.zone.Room.UDN))
+		steps = append(steps, func() error { return upnp.EnterAutomaticStandby(ctx, t.hc, t.zone.Transport, t.zone.Room.UDN) })
 	case "MANUAL_STANDBY":
-		errs = append(errs, upnp.EnterManualStandby(rctx, t.hc, t.zone.Transport, t.zone.Room.UDN))
+		steps = append(steps, func() error { return upnp.EnterManualStandby(ctx, t.hc, t.zone.Transport, t.zone.Room.UDN) })
 	}
 	// Standby goes through the zone renderer, so the room leaves the zone
 	// last (measured in this order, 2026-10-15).
 	if t.formed != nil {
-		errs = append(errs, t.host.DropRoom(rctx, t.zone.Room.UDN))
+		steps = append(steps, func() error { return t.host.DropRoom(ctx, t.zone.Room.UDN) })
 	}
-	log.Info("play.restored", slog.Any("err", errors.Join(errs...)))
+	return steps
+}
+
+// now reads the source and the transport state of the zone.
+func (t *target) now(ctx context.Context) (uri, state string, err error) {
+	media, err := upnp.GetMediaInfo(ctx, t.hc, t.zone.Transport)
+	if err != nil {
+		return "", "", err
+	}
+	ti, err := upnp.GetTransportInfo(ctx, t.hc, t.zone.Transport)
+	return media.CurrentURI, ti.State, err
+}
+
+// learnSource notes what the zone shows as its source while it plays our
+// stream.
+func (t *target) learnSource(ctx context.Context, s *saved) {
+	media, err := upnp.GetMediaInfo(ctx, t.hc, t.zone.Transport)
+	if err == nil && media.CurrentURI != "" && !s.owns(media.CurrentURI) {
+		s.own = append(s.own, media.CurrentURI)
+	}
+}
+
+// ours reports whether uri is served by this process's stream server, for
+// any receiver. An earlier process that ended hard can have left it.
+func (t *target) ours(uri string) bool {
+	a, err := url.Parse(uri)
+	if err != nil || a.Host == "" {
+		return false
+	}
+	b, err := url.Parse(t.url)
+	return err == nil && a.Host == b.Host
 }
 
 // start points the zone at our stream, at volume unless it is negative.
@@ -317,8 +455,9 @@ func (t *target) watch(ctx context.Context, log *slog.Logger, start, deadline ti
 	return last, nil
 }
 
-// serve runs the stream server until the returned stop is called.
-func serve(log *slog.Logger, port int, h http.Handler) (stop func()) {
+// serve runs the stream server until the returned stop is called. A port
+// that cannot be had is an error: a zone would be taken over and stay silent.
+func serve(ctx context.Context, log *slog.Logger, port int, h http.Handler) (stop func(), err error) {
 	srv := &http.Server{
 		Addr:              net.JoinHostPort("", strconv.Itoa(port)),
 		Handler:           h,
@@ -327,17 +466,27 @@ func serve(log *slog.Logger, port int, h http.Handler) (stop func()) {
 		IdleTimeout: idleTimeout,
 	}
 	limitConns(srv, maxConns)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", srv.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("stream port %d: %w", port, err)
+	}
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("play.listen", slog.String("err", err.Error()))
 		}
 	}()
-	return func() { _ = srv.Close() }
+	return func() { _ = srv.Close() }, nil
 }
 
 // playTone streams a paced test tone to the room's zone and restores the
 // zone afterwards.
 func playTone(ctx context.Context, log *slog.Logger, o playOptions) error {
+	stop, err := serve(ctx, log, o.port, stream.NewHandler(stream.NewTone(440, 0.1, o.duration), log))
+	if err != nil {
+		return err
+	}
+	defer stop()
 	t, err := resolve(ctx, log, o)
 	if err != nil {
 		return err
@@ -346,14 +495,20 @@ func playTone(ctx context.Context, log *slog.Logger, o playOptions) error {
 	if err != nil {
 		return err
 	}
-	stop := serve(log, o.port, stream.NewHandler(stream.NewTone(440, 0.1, o.duration), log))
-	defer stop()
-	defer t.restore(ctx, log, s)
+	s.own = []string{t.url}
+	defer func() {
+		rctx, cancel := o.restoreContext(ctx)
+		defer cancel()
+		if err := t.restore(rctx, log, s); err != nil {
+			log.Warn("play.not_restored", slog.String("err", err.Error()))
+		}
+	}()
 
 	start := time.Now()
 	if err := t.start(ctx, log, o.volume); err != nil {
 		return err
 	}
+	t.learnSource(ctx, s)
 	_, err = t.watch(ctx, log, start, start.Add(o.duration+2*time.Second))
 	return err
 }

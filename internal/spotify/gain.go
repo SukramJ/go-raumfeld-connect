@@ -24,7 +24,7 @@ import (
 type gain struct {
 	r      io.Reader
 	volume atomic.Int32 // librespot's VOLUME, 0..65535
-	last   atomic.Int64 // unix nanoseconds of the last non-empty read
+	last   atomic.Int64 // when the last non-empty read was, since epoch; 0 = never
 	carry  []byte       // odd byte of a sample split across reads
 }
 
@@ -36,7 +36,7 @@ func (g *gain) Read(p []byte) (int, error) {
 	g.carry = g.carry[:0]
 	n, err := g.r.Read(p[k:])
 	if n > 0 {
-		g.last.Store(time.Now().UnixNano())
+		g.touch(time.Now())
 	}
 	n += k
 	if n%2 == 1 {
@@ -49,10 +49,16 @@ func (g *gain) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// epoch is what gain.last counts from. It carries the monotonic clock: a
+// change of the wall clock must not look like a silence.
+var epoch = time.Now()
+
+func (g *gain) touch(at time.Time) { g.last.Store(int64(at.Sub(epoch))) }
+
 // lastData is when audio last arrived, the zero time if never.
 func (g *gain) lastData() time.Time {
 	if ns := g.last.Load(); ns != 0 {
-		return time.Unix(0, ns)
+		return epoch.Add(time.Duration(ns))
 	}
 	return time.Time{}
 }

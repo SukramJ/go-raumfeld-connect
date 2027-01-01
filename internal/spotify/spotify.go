@@ -343,6 +343,7 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 		paused      bool
 		pausedAt    time.Time
 		activeSince time.Time
+		starvedAt   time.Time // the session ended for lack of audio, and no hook call came since
 		idle        <-chan time.Time
 		timer       *time.Timer
 	)
@@ -383,8 +384,15 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 			}
 			if active && timer == nil && time.Since(last) > timeout {
 				log.Info("spotify.no_audio", slog.Duration("for", time.Since(last).Round(time.Second)))
-				active = false
+				active, starvedAt = false, time.Now()
 				if !emit(Event{Kind: Inactive}) {
+					return
+				}
+			}
+			if !active && !starvedAt.IsZero() && last.After(starvedAt) {
+				log.Info("spotify.audio_again")
+				active, activeSince, starvedAt = true, time.Now(), time.Time{}
+				if !emit(Event{Kind: Active}) {
 					return
 				}
 			}
@@ -402,6 +410,9 @@ func session(ctx context.Context, raw <-chan rawEvent, events chan<- Event, g *g
 				return
 			}
 		case ev := <-raw:
+			if ev.kind != Volume {
+				starvedAt = time.Time{}
+			}
 			switch ev.kind {
 			case Active:
 				stopTimer()

@@ -61,21 +61,29 @@ func (s *supervised) launch(ctx context.Context) (*instance, error) {
 }
 
 func (s *supervised) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.stream.Load().ServeHTTP(w, r)
+	h := s.stream.Load()
+	if h == nil { // not started yet
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	h.ServeHTTP(w, r)
 }
 
 // rest waits for d and reports whether ctx still runs.
 func rest(ctx context.Context, d time.Duration) bool { return sleep(ctx, d) == nil }
 
-// run follows inst and its successors until ctx ends. It gives up with an
+// run follows inst and its successors until ctx ends. A first launch that
+// failed with err, and so has no inst, counts as a receiver that ended. It gives up with an
 // error when no receiver is left running: the process then ends, and its
 // own supervisor starts everything anew.
-func (s *supervised) run(ctx context.Context, inst *instance) error {
+func (s *supervised) run(ctx context.Context, inst *instance, err error) error {
 	pause := restartPause
 	for {
 		started := time.Now()
-		err := s.follow(inst.ctx, inst.receiver) //nolint:contextcheck // launch derived it from ctx
-		inst.cancel()
+		if inst != nil {
+			err = s.follow(inst.ctx, inst.receiver) //nolint:contextcheck // launch derived it from ctx
+			inst.cancel()
+		}
 		if ctx.Err() != nil {
 			// The stop is wanted, however the process took it: the signal
 			// may also have reached it before this process.

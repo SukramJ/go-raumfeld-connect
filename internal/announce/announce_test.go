@@ -261,3 +261,19 @@ func TestAvahiPublish(t *testing.T) {
 	}
 	stop()
 }
+
+// While the host does not answer, announcements that ended are made again.
+func TestAnnouncementsAreKeptWithoutTheHost(t *testing.T) {
+	t.Parallel()
+	a, bb := netip.AddrPortFrom(ipA, 1001), netip.AddrPortFrom(ipB, 1002)
+	b := newBench(map[netip.AddrPort]string{a: "Terrasse", bb: "Bad"}, oneS(1001, 1002))
+	b.step(t, a, bb)
+	b.cfg.Speakers = func(context.Context) ([]netip.Addr, error) { return nil, errors.New("no route to host") }
+	close(b.running[a]) // avahi-daemon was restarted
+	if err := b.round(t.Context()); err == nil {
+		t.Error("the host's silence is not reported")
+	}
+	if len(b.running) != 2 || b.started != 3 {
+		t.Errorf("%d announcements, %d started; want 2 and 3", len(b.running), b.started)
+	}
+}

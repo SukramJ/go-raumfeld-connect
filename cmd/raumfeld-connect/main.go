@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -97,15 +98,15 @@ func main() {
 	slog.SetDefault(logger)
 	logger.Info("raumfeld-connect.boot", slog.String("build", version.String()))
 
+	bridging := *airplayRoom != "" || *spotifyRoom != "" || *announceSpotify
+	err := checkFlags(*hostAddr, *room, bridging)
+	if err != nil {
+		logger.Error("raumfeld-connect.flags", slog.String("err", err.Error()))
+		os.Exit(2)
+	}
 	if *hostAddr == "" {
 		logger.Warn("raumfeld-connect.not_implemented")
 		return
-	}
-	var err error
-	bridging := *airplayRoom != "" || *spotifyRoom != "" || *announceSpotify
-	if *room != "" && bridging {
-		logger.Error("raumfeld-connect.flags", slog.String("err", "--play-tone excludes --airplay, --spotify and --spotify-announce"))
-		os.Exit(2)
 	}
 	switch {
 	case bridging:
@@ -123,6 +124,7 @@ func main() {
 			maxVolume: *maxVolume,
 			announce:  *announceSpotify,
 			avahi:     *avahiPublish,
+			stateDir:  stateDir(os.Getenv),
 		}, playOptions{
 			host: *hostAddr, port: *port, advertise: *advertise, volume: *volume, formZone: true,
 		})
@@ -143,6 +145,25 @@ func main() {
 		logger.Error("raumfeld-connect.inspect", slog.String("err", err.Error()))
 		os.Exit(1)
 	}
+}
+
+// checkFlags refuses what cannot work. A service with an empty settings file
+// must not end as if all was well: systemd would leave it down.
+func checkFlags(hostAddr, tone string, bridging bool) error {
+	switch {
+	case hostAddr == "" && (bridging || tone != ""):
+		return errors.New("--host is empty; the installed service takes it from RAUMFELD_HOST in its settings file")
+	case tone != "" && bridging:
+		return errors.New("--play-tone excludes --airplay, --spotify and --spotify-announce")
+	}
+	return nil
+}
+
+// stateDir is the directory systemd gives the service (StateDirectory=), ""
+// without one. systemd separates several with colons.
+func stateDir(env func(string) string) string {
+	dir, _, _ := strings.Cut(env("STATE_DIRECTORY"), ":")
+	return dir
 }
 
 func inspect(ctx context.Context, addr string) error {

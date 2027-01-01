@@ -52,6 +52,18 @@ func (z *zoneOwners) acquire(zoneUDN, rcv string) (owner string, ho *handoff, ok
 	return rcv, ho, true
 }
 
+// acquireIdle claims a zone that nobody plays to and nobody is about to take
+// over from the last owner.
+func (z *zoneOwners) acquireIdle(zoneUDN, id string) bool {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if _, held := z.owner[zoneUDN]; held || z.handed[zoneUDN] != nil {
+		return false
+	}
+	z.owner[zoneUDN] = id
+	return true
+}
+
 // wait records that rcv waits for the zone.
 func (z *zoneOwners) wait(zoneUDN, rcv string) {
 	z.mu.Lock()
@@ -87,14 +99,14 @@ func (z *zoneOwners) release(zoneUDN, rcv string) {
 	z.wake()
 }
 
-// unwait drops rcv from every wait list. A zone handed over that now has
+// unwait drops rcv from every wait list but that of the zone except. A zone handed over that now has
 // neither owner nor waiter is returned: the caller must restore it.
-func (z *zoneOwners) unwait(rcv string) []*handoff {
+func (z *zoneOwners) unwait(rcv, except string) []*handoff {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	var orphans []*handoff
 	for zoneUDN, waiting := range z.waiting {
-		if !waiting[rcv] {
+		if zoneUDN == except || !waiting[rcv] {
 			continue
 		}
 		delete(waiting, rcv)

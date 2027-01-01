@@ -38,9 +38,23 @@ func head(t *testing.T, addr string) (net.Conn, error) {
 
 func TestServeBoundsConnections(t *testing.T) {
 	t.Parallel()
-	port := freePort(t)
+	var (
+		port int
+		stop func()
+		err  error
+	)
+	for range 5 { // another test can take the port first
+		port = freePort(t)
+		stop, err = serve(t.Context(), slog.New(slog.DiscardHandler), port, stream.NewHandler(stream.NewTone(440, 0.1, 0), slog.New(slog.DiscardHandler)))
+		if err == nil {
+			break
+		}
+	}
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	defer serve(slog.New(slog.DiscardHandler), port, stream.NewHandler(stream.NewTone(440, 0.1, 0), slog.New(slog.DiscardHandler)))()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
 	var resp *http.Response
 	eventually(t, func() string {
 		r, err := http.Get("http://" + addr + "/") //nolint:bodyclose // closed below

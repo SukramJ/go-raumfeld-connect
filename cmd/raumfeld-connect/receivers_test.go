@@ -27,21 +27,30 @@ import (
 type fakeHost struct {
 	*httptest.Server
 
-	mu       sync.Mutex
-	assigned bool // the room is in a zone
-	power    string
-	uri      string
-	volume   string
-	state    string
-	drops    int
-	failures int // getZones calls to answer with 500
+	mu        sync.Mutex
+	assigned  bool // the room is in a zone
+	power     string
+	uri       string
+	volume    string
+	state     string
+	drops     int
+	failures  int // getZones calls to answer with 500
+	zone      string
+	shown     bool   // the source was read while the zone played
+	fail      string // SOAP action to answer with 500 once
+	down      bool   // answer everything with 503
+	refusals  int    // requests answered while down
+	standbys  int    // EnterAutomaticStandby calls; the room does not show it
+	downAfter string // goes down at this SOAP action
+	dir       string // state directory of the receivers
+	pause     time.Duration
 }
 
 var soapArg = regexp.MustCompile(`<(CurrentURI|DesiredVolume)>([^<]*)</`)
 
 func newFakeHost(t *testing.T, assigned bool, power string) *fakeHost {
 	t.Helper()
-	f := &fakeHost{assigned: assigned, power: power, uri: "http://radio/", volume: "27", state: "STOPPED"}
+	f := &fakeHost{assigned: assigned, power: power, uri: "http://radio/", volume: "27", state: "STOPPED", zone: "uuid:z", pause: 50 * time.Millisecond}
 	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
 	return f
@@ -50,6 +59,11 @@ func newFakeHost(t *testing.T, assigned bool, power string) *fakeHost {
 func (f *fakeHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.down {
+		f.refusals++
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	switch r.URL.Path {
 	case "/getZones":
 		if f.failures > 0 {
@@ -59,12 +73,12 @@ func (f *fakeHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		room := `<room name="A" udn="uuid:a" powerState="` + f.power + `"/>`
 		if f.assigned {
-			_, _ = io.WriteString(w, `<zoneConfig><zones><zone udn="uuid:z">`+room+`</zone></zones></zoneConfig>`)
+			_, _ = io.WriteString(w, `<zoneConfig><zones><zone udn="`+f.zone+`">`+room+`</zone></zones></zoneConfig>`)
 		} else {
 			_, _ = io.WriteString(w, `<zoneConfig><unassignedRooms>`+room+`</unassignedRooms></zoneConfig>`)
 		}
 	case "/listDevices":
-		_, _ = io.WriteString(w, `<devices><device udn="uuid:z" location="`+f.URL+`/z.xml"/></devices>`)
+		_, _ = io.WriteString(w, `<devices><device udn="`+f.zone+`" location="`+f.URL+`/z.xml"/></devices>`)
 	case "/connectRoomsToZone":
 		f.assigned = true
 	case "/dropRoomJob":
@@ -88,11 +102,24 @@ func (f *fakeHost) soap(w http.ResponseWriter, r *http.Request) {
 		arg = string(m[2])
 	}
 	_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPACTION"), `"`), "#")
+	if action == f.fail {
+		f.fail = ""
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if action == f.downAfter {
+		f.down = true
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	out := ""
 	switch action {
+	case "EnterAutomaticStandby":
+		f.standbys++
 	case "GetTransportInfo":
 		out = "<CurrentTransportState>" + f.state + "</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"
 	case "GetMediaInfo":
+		f.shown = f.shown || f.state == "PLAYING"
 		out = "<NrTracks>0</NrTracks><MediaDuration></MediaDuration><CurrentURI>" + f.uri + "</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
 	case "GetVolume":
 		out = "<CurrentVolume>" + f.volume + "</CurrentVolume>"
@@ -120,6 +147,21 @@ func (f *fakeHost) String() string {
 		uri = u.Path
 	}
 	return fmt.Sprintf("%s volume=%s %s power=%s assigned=%v drops=%d", uri, f.volume, f.state, f.power, f.assigned, f.drops)
+}
+
+// taken waits until the bridge has finished its takeover.
+func (f *fakeHost) taken(t *testing.T, state string) {
+	t.Helper()
+	f.want(t, state)
+	eventually(t, func() string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if !f.shown {
+			return "the takeover does not end"
+		}
+		return ""
+	})
+	time.Sleep(20 * time.Millisecond) // for the answer to arrive
 }
 
 func (f *fakeHost) want(t *testing.T, state string) {
@@ -167,9 +209,13 @@ func (f *fakeHost) receiver(t *testing.T, kind string, volume int, owners *zoneO
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = runBridge(ctx, slog.New(slog.DiscardHandler), rcv, playOptions{
+		log, o := slog.New(slog.DiscardHandler), playOptions{
 			host: u.Hostname(), hostPort: port, room: "A", path: "/" + kind, volume: volume, formZone: true, advertise: "192.0.2.1",
-		}, owners)
+			pause: f.pause, restore: time.Second,
+		}
+		keep := newKeeper(ctx, log, o, owners, f.dir)
+		_ = runBridge(ctx, log, rcv, o, owners, keep)
+		keep.wait()
 	}()
 	t.Cleanup(func() { cancel(); <-done; _ = pr.Close() })
 	return s

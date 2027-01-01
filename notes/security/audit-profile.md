@@ -22,8 +22,10 @@ mDNS. What was measured about the devices is in [`CLAUDE.md`](../../CLAUDE.md).
    addresses, and the MAC address some stream URIs carry.
 4. **Availability**: each room can be played to, and gets its zone back afterwards.
 
-The bridge itself stores no passwords, tokens or keys and keeps no state on disk
-beyond temporary files.
+The bridge itself stores no passwords, tokens or keys. Beyond temporary files it
+keeps one file per room that plays in its state directory (`STATE_DIRECTORY`), mode
+0600: source address and metadata, volume, standby and zone from before the session.
+It is deleted once the room has that back. Decided by the owner on 2027-01-01.
 
 ## Attackers
 

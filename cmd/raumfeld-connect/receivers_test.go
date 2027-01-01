@@ -27,21 +27,23 @@ import (
 type fakeHost struct {
 	*httptest.Server
 
-	mu       sync.Mutex
-	assigned bool // the room is in a zone
-	power    string
-	uri      string
-	volume   string
-	state    string
-	drops    int
-	failures int // getZones calls to answer with 500
-	zone     string
-	shown    bool   // the source was read while the zone played
-	fail     string // SOAP action to answer with 500 once
-	down     bool   // answer everything with 503
-	refusals int    // requests answered while down
-	dir      string // state directory of the receivers
-	pause    time.Duration
+	mu        sync.Mutex
+	assigned  bool // the room is in a zone
+	power     string
+	uri       string
+	volume    string
+	state     string
+	drops     int
+	failures  int // getZones calls to answer with 500
+	zone      string
+	shown     bool   // the source was read while the zone played
+	fail      string // SOAP action to answer with 500 once
+	down      bool   // answer everything with 503
+	refusals  int    // requests answered while down
+	standbys  int    // EnterAutomaticStandby calls; the room does not show it
+	downAfter string // goes down at this SOAP action
+	dir       string // state directory of the receivers
+	pause     time.Duration
 }
 
 var soapArg = regexp.MustCompile(`<(CurrentURI|DesiredVolume)>([^<]*)</`)
@@ -105,8 +107,15 @@ func (f *fakeHost) soap(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	if action == f.downAfter {
+		f.down = true
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	out := ""
 	switch action {
+	case "EnterAutomaticStandby":
+		f.standbys++
 	case "GetTransportInfo":
 		out = "<CurrentTransportState>" + f.state + "</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"
 	case "GetMediaInfo":

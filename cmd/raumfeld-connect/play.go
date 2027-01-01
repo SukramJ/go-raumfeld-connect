@@ -165,11 +165,21 @@ type saved struct {
 
 func (s *saved) owns(uri string) bool { return slices.Contains(s.own, uri) }
 
-// foreign reports whether uri is a source somebody else chose while the zone
-// was ours. No source at all is none.
-func (s *saved) foreign(uri string) bool {
-	return uri != "" && !s.owns(uri) && (!s.former || uri != s.media.CurrentURI)
+// foreign reports whether uri, in the transport state given, is a source
+// somebody else chose while the zone was ours. No source at all is none, and
+// neither is the former one, unless somebody plays it.
+func (s *saved) foreign(uri, state string) bool {
+	switch uri {
+	case "":
+		return false
+	case s.media.CurrentURI:
+		return !s.former && !s.owns(uri) && runs(state)
+	}
+	return !s.owns(uri)
 }
+
+// runs reports whether a zone in this transport state plays or is about to.
+func runs(state string) bool { return state == "PLAYING" || state == "TRANSITIONING" }
 
 func (t *target) save(ctx context.Context, log *slog.Logger) (*saved, error) {
 	media, err := upnp.GetMediaInfo(ctx, t.hc, t.zone.Transport)
@@ -207,12 +217,12 @@ func (o playOptions) restoreContext(ctx context.Context) (context.Context, conte
 // error if a step failed and is worth another try; what the renderer refuses
 // with a UPnP error is logged only.
 func (t *target) restore(ctx context.Context, log *slog.Logger, s *saved) error {
-	media, err := upnp.GetMediaInfo(ctx, t.hc, t.zone.Transport)
+	uri, state, err := t.now(ctx)
 	if final(err) != nil {
 		return err
 	}
 	s.tries++
-	if err == nil && s.foreign(media.CurrentURI) {
+	if err == nil && s.foreign(uri, state) {
 		log.Info("play.left_alone", slog.String("room", t.zone.Room.Name), slog.String("reason", "another source was chosen"))
 		return nil
 	}

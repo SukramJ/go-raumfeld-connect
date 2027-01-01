@@ -50,10 +50,11 @@ func (f *fakeHost) stays(t *testing.T, state string) {
 func TestRoomPlaysAgainAfterAnOutage(t *testing.T) {
 	t.Parallel()
 	for name, after := range map[string]func(*fakeHost){
-		"the zone has stopped":      func(f *fakeHost) { f.state = "STOPPED" },
-		"the zone has no source":    func(f *fakeHost) { f.state, f.uri = "STOPPED", "" },
-		"the zone is another one":   func(f *fakeHost) { f.state, f.uri, f.zone = "STOPPED", "", "uuid:new" },
-		"the stream never comes up": func(f *fakeHost) { f.state = "TRANSITIONING" },
+		"the zone has stopped":           func(f *fakeHost) { f.state = "STOPPED" },
+		"the zone has no source":         func(f *fakeHost) { f.state, f.uri = "STOPPED", "" },
+		"the zone has its former source": func(f *fakeHost) { f.state, f.uri = "STOPPED", "http://radio/" },
+		"the zone is another one":        func(f *fakeHost) { f.state, f.uri, f.zone = "STOPPED", "", "uuid:new" },
+		"the stream never comes up":      func(f *fakeHost) { f.state = "TRANSITIONING" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -439,4 +440,52 @@ func newSessionHost(t *testing.T, redirects *int) string {
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// Putting back breaks off after the source: the next process does the rest.
+func TestHalfRestoredRoomIsFinishedByTheNextProcess(t *testing.T) {
+	f := newFakeHost(t, false, "MANUAL_STANDBY")
+	f.dir = t.TempDir()
+	t.Run("first process", func(t *testing.T) {
+		air := f.receiver(t, "airplay", 40, newZoneOwners())
+		air <- sessionEvent{kind: sessionActive}
+		f.taken(t, playingA)
+		f.change(func() { f.downAfter = "Stop" })
+	})
+	f.change(func() {
+		if !f.down || f.uri != "http://radio/" {
+			t.Errorf("down=%v uri=%s, want the source put back and no more", f.down, f.uri)
+		}
+		f.down, f.downAfter = false, ""
+	})
+	f.receiver(t, "airplay", 40, newZoneOwners())
+	f.want(t, asleepOut)
+}
+
+// Standby takes seconds to show. A session right after another must not take
+// the room for one that was awake.
+func TestStandbyIsKeptOverTwoSessions(t *testing.T) {
+	t.Parallel()
+	f := newFakeHost(t, true, "AUTOMATIC_STANDBY")
+	air := f.receiver(t, "airplay", 40, newZoneOwners())
+	for n := 1; n <= 2; n++ {
+		air <- sessionEvent{kind: sessionActive}
+		f.want(t, strings.Replace(playingA, "power=ACTIVE", "power="+f.powerNow(), 1))
+		f.change(func() { f.power = "ACTIVE" }) // it wakes on Play, and stays so for a while
+		air <- sessionEvent{kind: sessionInactive}
+		eventually(t, func() string {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.standbys != n {
+				return fmt.Sprintf("%d times to standby, want %d", f.standbys, n)
+			}
+			return ""
+		})
+	}
+}
+
+func (f *fakeHost) powerNow() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.power
 }

@@ -4,13 +4,14 @@
 
 ### Changed
 
-- **A room plays again after an outage.** While a session lasts, the bridge
+- **A room is taken again after an outage** (tested with a simulated host; the
+  restart of a real one is not measured). While a session lasts, the bridge
   looks at the zone every 5 s. When the host or the speaker was away and the
   zone no longer plays, the room is taken over again; before, it stayed
   silent until the session was started anew.
 - **The Raumfeld app wins.** When somebody stops the room or chooses another
   source in the app during a session, the bridge leaves it at that until the
-  next session. The end of the session no longer stops that source or sets
+  next session, or until Spotify is paused and resumed. The end of the session no longer stops that source or sets
   the volume.
 - **A room gets back what it had before a session, also later.** If the
   speaker does not answer at the end of a session, the bridge tries again
@@ -37,9 +38,10 @@
 - Installing a release before 0.4.0 wrote a unit with options it does not
   know, and the service did not start.
 - A zone formed for a room is dissolved when the takeover fails after that.
-- A Spotify session that ended for lack of audio, as when the Internet
-  connection fails, returns with the audio. Setting the clock back no longer
-  ends a session.
+- A Spotify session that ended for lack of audio returns with the audio. A
+  change of the wall clock no longer ends a session or hides a silence.
+- A room in standby that is played to again within seconds of a session goes
+  back to standby afterwards.
 - Volume changes that come while a speaker does not answer are merged, so
   that the end of the session does not wait for each.
 - `--spotify-announce` renews its announcements while the host is away, and

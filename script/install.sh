@@ -393,7 +393,8 @@ Description=Raumfeld AirPlay 2 and Spotify Connect bridge (${SERVICE_NAME})
 Documentation=https://github.com/${REPO}
 After=network-online.target nqptp.service avahi-daemon.service
 # Wants=, not Requires=: if one of them is stopped or fails at boot, the
-# bridge goes on and uses it when it is back.
+# bridge goes on. Whether shairport-sync and librespot find it again once it
+# is back is not verified.
 Wants=network-online.target nqptp.service avahi-daemon.service
 
 [Service]

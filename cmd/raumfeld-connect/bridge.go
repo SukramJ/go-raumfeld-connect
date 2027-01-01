@@ -441,7 +441,7 @@ func (b *bridge) original(ctx context.Context, t *target, waited bool) (*saved, 
 		if err != nil {
 			return nil, err
 		}
-		if state == "PLAYING" && !t.ours(uri) {
+		if runs(state) && !t.ours(uri) {
 			return nil, nil //nolint:nilnil // documented
 		}
 	}
@@ -449,6 +449,7 @@ func (b *bridge) original(ctx context.Context, t *target, waited bool) (*saved, 
 	if err != nil {
 		return nil, err
 	}
+	s.power = b.keep.power(t.zone.Room.UDN, s.power)
 	uri := s.media.CurrentURI
 	former, outage := b.s, b.s != nil
 	b.s = nil
@@ -463,7 +464,7 @@ func (b *bridge) original(ctx context.Context, t *target, waited bool) (*saved, 
 			s.media = upnp.MediaInfo{}
 		}
 		return s, nil
-	case former.foreign(uri) && uri != former.media.CurrentURI:
+	case former.foreign(uri, ""):
 		b.keep.forget(former)
 		if outage {
 			return nil, nil //nolint:nilnil // documented
@@ -489,7 +490,8 @@ func (b *bridge) look(ctx context.Context) {
 	defer cancel()
 	t := b.t
 	if b.away {
-		// The host's ports and the zones change.
+		// Ports are dynamic and a zone formed anew has a new UDN; whether an
+		// outage changes them is not measured, so look both up again.
 		o := b.o
 		o.formZone = false
 		now, err := resolve(ctx, b.log, o)
@@ -515,7 +517,7 @@ func (b *bridge) look(ctx context.Context) {
 			b.away, b.idle = true, 0
 			b.log.Warn(b.kind+".zone_away", slog.String("err", err.Error()))
 		}
-	case b.s.foreign(uri):
+	case b.s.foreign(uri, state):
 		b.leave()
 	case uri != "" && state == "PLAYING", uri != "" && starting && !b.away:
 		if b.away {
@@ -571,7 +573,7 @@ func (b *bridge) end(ctx context.Context, shutdown bool) {
 	rctx, cancel := b.o.restoreContext(ctx)
 	defer cancel()
 	if !shutdown {
-		if uri, _, err := b.t.now(rctx); err == nil && b.s.foreign(uri) {
+		if uri, state, err := b.t.now(rctx); err == nil && b.s.foreign(uri, state) {
 			b.leave()
 			return
 		}
@@ -598,6 +600,7 @@ func (b *bridge) restore(ctx context.Context, t *target, s *saved) {
 		err = t.restore(rctx, b.log, s)
 	}
 	if err == nil {
+		b.keep.restored(t.zone.Room.UDN, s)
 		b.keep.forget(s)
 		return
 	}

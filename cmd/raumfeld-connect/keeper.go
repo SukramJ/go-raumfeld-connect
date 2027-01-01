@@ -36,7 +36,42 @@ type keeper struct {
 	wg     sync.WaitGroup
 
 	mu   sync.Mutex
-	late map[string]*saved // by saved.key
+	late map[string]*saved  // by saved.key
+	back map[string]standby // by stateKey: put back lately
+}
+
+// standby is the power state a room was put back to. The speaker needs about
+// ten seconds to show it (measured 2026-10-15 for automatic standby); a
+// takeover before that would read the room as awake, and leave it so.
+type standby struct {
+	power string
+	at    time.Time
+}
+
+const standbyShown = 15 * time.Second
+
+// restored notes that the room was put back to s.
+func (k *keeper) restored(roomUDN string, s *saved) {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.back[stateKey(roomUDN)] = standby{s.power, time.Now()}
+}
+
+// power returns the power state a room is in or on its way to; read is what
+// it shows.
+func (k *keeper) power(roomUDN, read string) string {
+	if k == nil {
+		return read
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if b, ok := k.back[stateKey(roomUDN)]; ok && b.power != "" && time.Since(b.at) < standbyShown {
+		return b.power
+	}
+	return read
 }
 
 const (
@@ -50,7 +85,7 @@ const (
 // newKeeper returns a keeper that works until ctx ends. It starts to put
 // back the rooms an earlier process left files for in dir.
 func newKeeper(ctx context.Context, log *slog.Logger, o playOptions, owners *zoneOwners, dir string) *keeper {
-	k := &keeper{log: log, o: o, owners: owners, dir: dir, ctx: ctx, late: map[string]*saved{}}
+	k := &keeper{log: log, o: o, owners: owners, dir: dir, ctx: ctx, late: map[string]*saved{}, back: map[string]standby{}}
 	if dir == "" {
 		return k
 	}
@@ -175,9 +210,16 @@ func (k *keeper) forget(s *saved) {
 
 // later tries again to put back a room that did not answer.
 func (k *keeper) later(s *saved) {
-	if k != nil {
-		k.retry(s, k.o.retryPause())
+	if k == nil {
+		return
 	}
+	if k.dir != "" {
+		// Part of it may be done, which a next process must know.
+		if err := k.write(s); err != nil {
+			k.log.Warn("play.state_file", slog.String("err", err.Error()))
+		}
+	}
+	k.retry(s, k.o.retryPause())
 }
 
 // retry tries to put back s until nothing is left to do. s belongs to who
@@ -241,7 +283,7 @@ func (k *keeper) putBack(key, room string, s *saved) error {
 	t, err := resolve(ctx, k.log, o)
 	var nz *zone.NoZoneError
 	if errors.As(err, &nz) {
-		// It has no renderer any more, nor anything of ours.
+		// It has no zone renderer to put anything back through.
 		if k.take(key, s) {
 			k.forget(s)
 		}
@@ -269,6 +311,7 @@ func (k *keeper) putBack(key, room string, s *saved) error {
 		}
 		k.log.Error("play.given_up", slog.String("room", room), slog.String("err", err.Error()))
 	}
+	k.restored(t.zone.Room.UDN, s)
 	k.forget(s)
 	return nil
 }

@@ -185,8 +185,8 @@ func (a *announcer) round(ctx context.Context) error {
 	}
 	speakers, hostErr := a.cfg.Speakers(ctx)
 	if hostErr != nil {
-		// The speakers do without the host for Spotify; go on with its last
-		// answer.
+		// Whether their Spotify service works without the host is not
+		// measured; it is asked below. Go on with the host's last answer.
 		speakers = a.speakers
 	}
 	a.speakers = speakers

@@ -76,9 +76,10 @@ What a room had before a session (source, volume, standby, zone) is put back
 when the session ends. If the speaker does not answer then, the bridge tries
 again until it does; if the service was killed or the power failed, it does so
 at the next start, from a file in `/var/lib/go-raumfeld-connect` that is
-deleted afterwards. After an outage of the host or the speaker the room plays
-on by itself. A stop or another source chosen in the Raumfeld app is left
-alone: the bridge takes the room again with the next session.
+deleted afterwards. After an outage of the host or the speaker the bridge takes
+the room again by itself (tested with a simulated host). A stop or another
+source chosen in the Raumfeld app is left alone until the next session, or
+until Spotify is paused and resumed.
 
 After install:
 

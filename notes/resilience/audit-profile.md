@@ -82,7 +82,7 @@ waits 20 s.
 | AirPlay and Spotify want the same room | the second waits for the first | `README.md` |
 | Update | the configuration is not changed | `script/install.sh` |
 | Crash or power cut while a room plays | the next start puts the room back | `README.md` |
-| Host or speaker away during a session | the room plays on afterwards | `README.md` |
+| Host or speaker away during a session | the bridge takes the room again | `README.md` |
 | Stop or another source in the Raumfeld app | left alone until the next session | `README.md` |
 | A changed address, months of running, backup | not stated | |
 
@@ -125,6 +125,7 @@ whole installer, a real receiver program or hours of play in CI.
 
 ## Not verified
 
+- What a real host shows after its restart: source, state, zones and ports.
 - What `GetMediaInfo` shows while our stream plays and after a change in the
   app. The bridge notes what it shows right after the start and compares.
 - Whether a zone stops after 6 h 45 min, the size in the WAV header. It would

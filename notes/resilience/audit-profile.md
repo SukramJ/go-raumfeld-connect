@@ -16,7 +16,7 @@ neither the documentation nor the code answers the question. Read at v0.5.0.
 
 AirPlay and Spotify in the rooms. The Raumfeld system goes on without the
 service. During a session the room's former source, volume and standby state
-are known to the service only.
+are known to the service only, in memory and in one file per room.
 
 ## State
 
@@ -25,13 +25,14 @@ are known to the service only.
 | Configuration: host, rooms, flags | `/etc/go-raumfeld-connect/raumfeld-connect.env` | first run of the installer, then only by the user | by the user | none | `script/install.sh` |
 | systemd unit | `/etc/systemd/system`; the former one as `.bak` | every run of the installer | yes | none | `script/install.sh` |
 | Programs | `/opt/go-raumfeld-connect`, sources in `/usr/local/src/go-raumfeld-connect` | every run of the installer | yes | release tag | `script/install.sh` |
-| Former source, volume and standby of a room | memory | when a session takes the zone | no | none | `save`, `saved` in `play.go` |
+| Former source, volume and standby of a room | memory, and `room-*.json` (0600) in `/var/lib/go-raumfeld-connect`; replaced as a whole, a damaged one is logged and removed | before the first change of a takeover; deleted when the room has it back | no | none; unknown to releases up to 0.5.0 | `saved` in `play.go`, `keeper.go` |
 | Which receiver holds a zone, and which waits | memory | at take-over and hand-over | yes | none | `zones.go` |
 | Stream address, volume and a zone made for the room | the Raumfeld system | at take-over; put back at the end | from the saved state | belongs to the system | `start`, `restore` in `play.go` |
 | Receiver configuration and hook socket | a temporary directory per child | at each start of a child | yes | none | `internal/airplay`, `internal/spotify` |
 | Shared Spotify names and announcements | memory | every 30 s | yes | none | `internal/announce` |
 
-The service writes no file that must survive a restart.
+Without `STATE_DIRECTORY`, as when started by hand, or when the file cannot be
+written, that state is in memory only.
 
 ## Supported upgrades
 
@@ -39,7 +40,7 @@ An update is another run of the installer. It leaves the configuration alone.
 
 | From | To | Way back | Where it is promised |
 | --- | --- | --- | --- |
-| any | latest, or a named release | the installer can take an older release; whether that is supported is not stated | `README.md`, `script/install.sh` |
+| any | latest, or a named release | an older release with the same installer; the former program is kept as `.bak` | `README.md`, `script/install.sh` |
 | before 0.2.2 on 32-bit ARM | no build | not stated | `changelog.md` |
 | before 0.3.0 | `RAUMFELD_SPOTIFY_ROOMS` must be added by hand to offer Spotify | not stated | `changelog.md` |
 | before 0.4.0 | the service announces Spotify of speakers with shared names; a room that is also listed for librespot then appears twice | not stated | `changelog.md` |
@@ -55,16 +56,17 @@ points, the documentation does not state it yet and this decision counts.
   where the documentation names it, for example a renamed option.
 - **Way back:** only with a copy made before the update. An older release must not
   silently damage newer data. Ways back that are already documented stay valid.
-- **Power cut, full disk, missing peer:** not decided.
+- **Power cut, full disk, missing peer:** the service goes on without a person or a
+  restart once the cause is gone; what was confirmed stays, files stay readable.
 
 ## Dependencies
 
 | Needs | If it is gone at start | If it goes while running | Code |
 | --- | --- | --- | --- |
-| Raumfeld host and speaker | the service starts; a session looks for its zone every 5 s while it lasts | a request ends after 5 s; a failed resume gives the zone up and takes it again; putting back is tried once, within 10 s | `bridge.go`, `play.go` |
-| Receiver programs | the first failed launch ends the process | a child that ends is started again after 1 s, growing to 5 min; when the last one is gone the process ends with an error | `runBridges`, `supervised.run` |
-| Stream port 59317 | the failure is logged | does not apply | `serve` in `play.go` |
-| avahi, nqptp | systemd starts them first | `Requires=` in the unit; an announcement that ends is made again in a later round | `script/install.sh`, `internal/announce` |
+| Raumfeld host and speaker | the service starts; a session looks for its zone every 5 s while it lasts | looked at every 5 s; after an outage the room is taken again; putting back is repeated, after 5 s and up to every minute | `look` in `bridge.go`, `keeper.go` |
+| Receiver programs | tried again like a child that ended; the process ends when none runs | a child that ends is started again after 1 s, growing to 5 min; when the last one is gone the process ends with an error | `runBridges`, `supervised.run` |
+| Stream port 59317 | the process ends with an error, systemd tries again | does not apply | `serve` in `play.go` |
+| avahi, nqptp | systemd starts them first | `Wants=` in the unit: the service goes on. Whether the receivers register with a new avahi-daemon is not verified; an announcement that ends is made again in a later round | `script/install.sh`, `internal/announce` |
 | Fixed addresses of host and machine | the documentation asks for them | a changed address: not stated | `README.md` |
 | systemd | | `Restart=on-failure` after 5 s | `script/install.sh` |
 
@@ -79,7 +81,10 @@ waits 20 s.
 | A receiver ends by itself | it is started again; with none left, systemd starts the service again | `changelog.md`, 0.5.0 |
 | AirPlay and Spotify want the same room | the second waits for the first | `README.md` |
 | Update | the configuration is not changed | `script/install.sh` |
-| Crash or power cut while a room plays, a changed address, months of running, backup | not stated | |
+| Crash or power cut while a room plays | the next start puts the room back | `README.md` |
+| Host or speaker away during a session | the room plays on afterwards | `README.md` |
+| Stop or another source in the Raumfeld app | left alone until the next session | `README.md` |
+| A changed address, months of running, backup | not stated | |
 
 ## Growth
 
@@ -93,14 +98,17 @@ waits 20 s.
 
 ## Checks that already run
 
-The tests use a simulated host and shell scripts as receivers. None was found
-that runs the installer, a real receiver program or hours of play in CI.
+The tests use a simulated host and shell scripts as receivers. None runs the
+whole installer, a real receiver program or hours of play in CI.
 
 | Check | Covers | Does not cover |
 | --- | --- | --- |
 | `test` job: `TestReceiverIsStartedAgainWhileOthersRun`, `TestLastReceiverGoneIsAnError` | a killed child, alone and among others | the restart by systemd |
 | `test` job: `TestStopIsCleanWhenTheReceiverEndsFirst`, `TestRestartEndsAClientOfTheOldProcess` | order at a stop, a stream over a child's restart | a stop while a room plays on a real speaker |
-| `test` job: `TestTakeoverIsTriedAgainWhileTheSessionLasts` | one failed take-over | a host that is away for long |
+| `test` job: `TestTakeoverIsTriedAgainWhileTheSessionLasts`, `TestTakeoverIsTriedAgainAfterAnyStep` | one failed step of a take-over | |
+| `test` job: `TestRoomPlaysAgainAfterAnOutage`, `TestRoomIsPutBackAfterAnOutage`, `TestTheAppWins` | host away and back, the app in between | what a real host shows as source and state after its restart |
+| `test` job: `TestRoomIsPutBackAfterACrash` | the file of a process that put nothing back | a power cut; the file is synced, its directory not |
+| `test` job: `TestUnitFitsTheInstalledRelease`, `TestInstallerKeepsAWorkingProgram`, `TestUpdateLeavesIPv6Alone` | parts of `install.sh` | the whole installer, systemd |
 | `test` job: `TestBridgeGivesUpZoneThatDoesNotResume` | a failed resume: zone free, room put back | a speaker that does not answer then |
 | `test` job: `TestReceiversOfOneRoomShareTheZone`, `TestZoneOwnersHandOff`, `TestZoneOwnersOrphanedHandOff` | hand-over between two receivers | a crash in between |
 | `test` job: `TestStartWakesRoomThatRefusesPlay` | a room that must be woken twice | |
@@ -115,6 +123,14 @@ that runs the installer, a real receiver program or hours of play in CI.
 | The installer switches IPv6 off unless `KEEP_IPV6=1` | `README.md`, `script/install.sh` |
 | A zone passes from one receiver to the next without being put back in between | comment of `zoneOwners` in `zones.go` |
 
+## Not verified
+
+- What `GetMediaInfo` shows while our stream plays and after a change in the
+  app. The bridge notes what it shows right after the start and compares.
+- Whether a zone stops after 6 h 45 min, the size in the WAV header. It would
+  look like a stop in the app.
+- Whether receivers register again with a restarted avahi-daemon.
+
 ## Slices
 
 The topic letters are those of the method's catalogue: A upgrade, C interrupted
@@ -123,6 +139,6 @@ and callbacks, H load, I notice and repair, J delivery.
 
 | # | Slice (event, process) | Files | Catalogue topics | Last audit |
 | --- | --- | --- | --- | --- |
-| 1 | The service is updated, stopped or crashes while a room plays | `cmd/raumfeld-connect/bridge.go`, `play.go`, `zones.go`, `script/install.sh` | A, C, D, J | |
-| 2 | The host, a speaker, a receiver program or avahi goes and comes back | `cmd/raumfeld-connect/`, `internal/host/`, `internal/upnp/`, `internal/airplay/`, `internal/spotify/`, `internal/announce/` | E, I | |
-| 3 | Months of running, with many sessions and clients that wait | `internal/stream/`, `internal/announce/`, `cmd/raumfeld-connect/` | F, G, H | |
+| 1 | The service is updated, stopped or crashes while a room plays | `cmd/raumfeld-connect/bridge.go`, `play.go`, `zones.go`, `script/install.sh` | A, C, D, J | 2027-01-01, on 2c33a05 |
+| 2 | The host, a speaker, a receiver program or avahi goes and comes back | `cmd/raumfeld-connect/`, `internal/host/`, `internal/upnp/`, `internal/airplay/`, `internal/spotify/`, `internal/announce/` | E, I | 2027-01-01, on 2c33a05 |
+| 3 | Months of running, with many sessions and clients that wait | `internal/stream/`, `internal/announce/`, `cmd/raumfeld-connect/` | F, G, H | 2027-01-01, on 2c33a05 |

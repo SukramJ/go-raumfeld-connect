@@ -61,11 +61,11 @@ func TestZoneOwnersOrphanedHandOff(t *testing.T) {
 	z.wait("zone1", "B")
 	z.handOff("zone1", "A", ho)
 	// B's session ends before it takes the zone: B must restore it.
-	orphans := z.unwait("B")
+	orphans := z.unwait("B", "")
 	if len(orphans) != 1 || orphans[0] != ho {
 		t.Fatalf("orphans = %v, want the handed state", orphans)
 	}
-	if len(z.unwait("B")) != 0 {
+	if len(z.unwait("B", "")) != 0 {
 		t.Fatal("orphan returned twice")
 	}
 }

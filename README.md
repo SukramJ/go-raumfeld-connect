@@ -42,8 +42,11 @@ curl -sSfL https://raw.githubusercontent.com/SukramJ/go-raumfeld-connect/main/sc
 Pin a specific version:
 
 ```bash
-curl -sSfL https://raw.githubusercontent.com/SukramJ/go-raumfeld-connect/main/script/install.sh | sudo bash -s -- 0.2.0
+curl -sSfL https://raw.githubusercontent.com/SukramJ/go-raumfeld-connect/main/script/install.sh | sudo bash -s -- 0.5.0
 ```
+
+This also goes back to an older release; the settings stay. The program
+that was there is kept as `/opt/go-raumfeld-connect/raumfeld-connect.bak`.
 
 Install a binary built with
 `make build` (for a container: `pct push <id> bin/raumfeld-connect /root/raumfeld-connect`):
@@ -67,6 +70,15 @@ upwards and on UDP 319/320 (PTP timing), and mDNS must reach the senders
 instance on the port it announces over mDNS. The installer disables IPv6 in the
 container: with IPv6 on, an iPhone connected over IPv6 but sent its clock
 over IPv4, and shairport-sync then played nothing (`KEEP_IPV6=1` keeps it).
+An update leaves IPv6 as it is.
+
+What a room had before a session (source, volume, standby, zone) is put back
+when the session ends. If the speaker does not answer then, the bridge tries
+again until it does; if the service was killed or the power failed, it does so
+at the next start, from a file in `/var/lib/go-raumfeld-connect` that is
+deleted afterwards. After an outage of the host or the speaker the room plays
+on by itself. A stop or another source chosen in the Raumfeld app is left
+alone: the bridge takes the room again with the next session.
 
 After install:
 

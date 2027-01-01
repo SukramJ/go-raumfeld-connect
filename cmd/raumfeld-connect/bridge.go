@@ -25,6 +25,7 @@ import (
 	"github.com/SukramJ/go-raumfeld-connect/internal/spotify"
 	"github.com/SukramJ/go-raumfeld-connect/internal/stream"
 	"github.com/SukramJ/go-raumfeld-connect/internal/upnp"
+	"github.com/SukramJ/go-raumfeld-connect/internal/zone"
 )
 
 // receiver is one room's audio source with its session changes, AirPlay
@@ -60,6 +61,7 @@ type bridgeConfig struct {
 	spotifyRooms []string
 	spotify      spotify.Config
 	maxVolume    int
+	stateDir     string // keeps what rooms had before a session, "" = memory only
 	announce     bool   // run the announcer of package announce
 	avahi        string // avahi-publish binary
 }
@@ -71,8 +73,8 @@ type bridgeConfig struct {
 // ends, so a zone is left alone while nobody plays to it. Receivers whose
 // rooms share a zone, or that offer the same room, share it: the first
 // session plays, the others wait until it is released. A receiver whose
-// process ends is started again; when none is left running, runBridges
-// returns an error.
+// process ends or cannot be started is started again; when none is left
+// running, runBridges returns an error.
 func runBridges(ctx context.Context, log *slog.Logger, bc bridgeConfig, o playOptions) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -82,11 +84,17 @@ func runBridges(ctx context.Context, log *slog.Logger, bc bridgeConfig, o playOp
 	}
 	bc.airplay.Hook = strconv.Quote(exe) + " -airplay-hook"
 	bc.spotify.Hook = exe
+	mux := http.NewServeMux()
+	stopServer, err := serve(ctx, log, o.port, mux)
+	if err != nil {
+		return err
+	}
+	defer stopServer()
 	warnNativeSpotify(ctx, log, o.host, bc.spotifyRooms)
 
 	owners := newZoneOwners()
-	mux := http.NewServeMux()
-	defer serve(log, o.port, mux)()
+	keep := newKeeper(ctx, log, o, owners, bc.stateDir)
+	defer func() { stop(); keep.wait() }()
 	var (
 		wg   sync.WaitGroup
 		errs []error
@@ -94,67 +102,59 @@ func runBridges(ctx context.Context, log *slog.Logger, bc bridgeConfig, o playOp
 	)
 	var up atomic.Int32 // receivers running; those not started yet count
 	up.Store(int32(len(bc.airplayRooms) + len(bc.spotifyRooms)))
-	run := func(kind, room, path string, start func(context.Context) (receiver, error)) error {
+	run := func(kind, room, path string, start func(context.Context) (receiver, error)) {
 		l := log.With(slog.String("room", room), slog.String("via", kind))
 		ro := o
 		ro.room, ro.path = room, path
 		s := &supervised{
 			log: l, kind: kind, room: room, start: start, up: &up,
-			follow: func(ctx context.Context, rcv receiver) error { return runBridge(ctx, l, rcv, ro, owners) },
+			follow: func(ctx context.Context, rcv receiver) error { return runBridge(ctx, l, rcv, ro, owners, keep) },
 		}
 		inst, err := s.launch(ctx)
-		if err != nil {
-			return err
-		}
 		mux.Handle(path, s)
 		wg.Go(func() {
-			if err := s.run(ctx, inst); err != nil {
+			if err := s.run(ctx, inst, err); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
 				stop()
 			}
 		})
-		return nil
-	}
-	failed := func(err error) error {
-		stop()
-		wg.Wait()
-		return errors.Join(append([]error{err}, errs...)...)
 	}
 	if bc.announce {
+		hc := &http.Client{Timeout: 5 * time.Second}
+		c, err := host.New("http://"+net.JoinHostPort(o.host, strconv.Itoa(host.DefaultPort)), hc)
+		if err != nil {
+			return err
+		}
 		defer startAnnouncer(ctx, len(bc.airplayRooms)+len(bc.spotifyRooms) > 0, func(ctx context.Context) {
 			announce.Run(ctx, announce.Config{
 				Bin: bc.avahi, Interval: announceInterval,
-				Speakers: func(ctx context.Context) ([]netip.Addr, error) { return speakerAddrs(ctx, o.host) },
+				Speakers: speakerAddrs(c),
 			}, log)
 		})()
 	}
 	for i, room := range bc.airplayRooms {
 		c := bc.airplay
 		c.Name, c.Port = room, bc.airplay.Port+i
-		if err := run("airplay", room, fmt.Sprintf("/airplay/%d.wav", i), func(ctx context.Context) (receiver, error) {
+		run("airplay", room, fmt.Sprintf("/airplay/%d.wav", i), func(ctx context.Context) (receiver, error) {
 			rcv, err := airplay.Start(ctx, c, log.With(slog.String("room", room)))
 			if err != nil {
 				return receiver{}, err
 			}
 			return airplayReceiver(ctx, room, rcv, bc.maxVolume), nil
-		}); err != nil {
-			return failed(err)
-		}
+		})
 	}
 	for i, room := range bc.spotifyRooms {
 		c := bc.spotify
 		c.Name = room
-		if err := run("spotify", room, fmt.Sprintf("/spotify/%d.wav", i), func(ctx context.Context) (receiver, error) {
+		run("spotify", room, fmt.Sprintf("/spotify/%d.wav", i), func(ctx context.Context) (receiver, error) {
 			rcv, err := spotify.Start(ctx, c, log.With(slog.String("room", room)))
 			if err != nil {
 				return receiver{}, err
 			}
 			return spotifyReceiver(ctx, room, rcv, bc.maxVolume), nil
-		}); err != nil {
-			return failed(err)
-		}
+		})
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -163,6 +163,7 @@ func runBridges(ctx context.Context, log *slog.Logger, bc bridgeConfig, o playOp
 // airplayReceiver adapts an AirPlay receiver's hook events.
 func airplayReceiver(ctx context.Context, room string, rcv *airplay.Receiver, maxVolume int) receiver {
 	ch := make(chan sessionEvent)
+	merged := mergeVolumes(ctx, ch)
 	go func() {
 		for {
 			var ev airplay.Event
@@ -187,12 +188,13 @@ func airplayReceiver(ctx context.Context, room string, rcv *airplay.Receiver, ma
 			}
 		}
 	}()
-	return receiver{kind: "airplay", room: room, source: rcv.Source, events: ch, wait: rcv.Wait}
+	return receiver{kind: "airplay", room: room, source: rcv.Source, events: merged, wait: rcv.Wait}
 }
 
 // spotifyReceiver adapts a Spotify receiver's session changes.
 func spotifyReceiver(ctx context.Context, room string, rcv *spotify.Receiver, maxVolume int) receiver {
 	ch := make(chan sessionEvent)
+	merged := mergeVolumes(ctx, ch)
 	go func() {
 		for {
 			var ev spotify.Event
@@ -221,16 +223,56 @@ func spotifyReceiver(ctx context.Context, room string, rcv *spotify.Receiver, ma
 			}
 		}
 	}()
-	return receiver{kind: "spotify", room: room, source: rcv.Source, events: ch, wait: rcv.Wait}
+	return receiver{kind: "spotify", room: room, source: rcv.Source, events: merged, wait: rcv.Wait}
+}
+
+// maxEvents bounds the session events that wait for a busy bridge.
+const maxEvents = 64
+
+// mergeVolumes passes events on. Of the volumes that wait for a bridge that
+// is busy, with a speaker that does not answer for one, only the newest is
+// kept: each costs a request, and the end of the session would wait for all.
+func mergeVolumes(ctx context.Context, in <-chan sessionEvent) <-chan sessionEvent {
+	out := make(chan sessionEvent)
+	go func() {
+		var q []sessionEvent
+		for {
+			var (
+				next sessionEvent
+				to   chan<- sessionEvent
+				from = in
+			)
+			if len(q) > 0 {
+				next, to = q[0], out
+			}
+			if len(q) >= maxEvents {
+				from = nil
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case to <- next:
+				q = q[1:]
+			case ev := <-from:
+				if ev.kind == sessionVolume {
+					q = slices.DeleteFunc(q, func(e sessionEvent) bool { return e.kind == sessionVolume })
+				}
+				q = append(q, ev)
+			}
+		}
+	}()
+	return out
 }
 
 // runBridge follows one receiver's session events until ctx ends or the
 // receiver's process exits.
-func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOptions, owners *zoneOwners) error {
+func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOptions, owners *zoneOwners, keep *keeper) error {
 	exited := make(chan error, 1)
 	go func() { exited <- rcv.wait() }()
-	b := &bridge{log: log, kind: rcv.kind, o: o, volume: o.volume, owners: owners}
+	b := &bridge{log: log, kind: rcv.kind, o: o, volume: o.volume, owners: owners, keep: keep}
 	go logStats(ctx, log, rcv, b.playing.Load)
+	look := time.NewTicker(o.retryPause())
+	defer look.Stop()
 
 	// When only this receiver ends, a waiting one gets the zone.
 	defer func() { b.end(ctx, ctx.Err() != nil) }()
@@ -241,11 +283,12 @@ func runBridge(ctx context.Context, log *slog.Logger, rcv receiver, o playOption
 			return <-exited
 		case err := <-exited:
 			return err
-		case <-b.again:
-			b.again = nil
-			if b.active && !b.paused && b.t == nil {
-				b.takeOver(ctx)
-			}
+		case <-b.freed:
+			b.tryAgain(ctx)
+		case <-b.retry:
+			b.tryAgain(ctx)
+		case <-look.C:
+			b.look(ctx)
 		case ev := <-rcv.events:
 			switch ev.kind {
 			case sessionActive:
@@ -272,44 +315,83 @@ type bridge struct {
 	o      playOptions
 	volume int // zone volume to apply, -1 = leave unchanged
 	owners *zoneOwners
+	keep   *keeper
 	active bool // the session is active
 	paused bool // the active session is paused
 
-	// again is closed when another takeover may succeed: a zone we wait for
-	// has been freed, or retryDelay has passed since we could not reach
-	// ours. nil if there is nothing to wait for.
-	again <-chan struct{}
+	// Another takeover may succeed when one of these is ready: a zone was
+	// freed while we wait for ours, or retryPause has passed.
+	freed <-chan struct{}
+	retry <-chan time.Time
+	busy  string // zone and owner we wait for, "" if we do not
+	last  string // error of the last takeover, to log it once
 
-	t       *target // nil while the zone is not ours
+	t *target // nil while the zone is not ours
+	// s is what the zone had before. Without t, it is what an outage left us:
+	// the room is to be taken again.
 	s       *saved
+	away    bool        // the zone did not answer the last look
+	idle    int         // looks in a row at a zone that is starting
+	stopped bool        // stopped in the app
 	playing atomic.Bool // t != nil, for the stats goroutine
 }
 
-// retryDelay lies between a failed look-up of the zone and the next one.
-const retryDelay = 5 * time.Second
-
 // id names the receiver as a zone owner. A room can have two receivers.
 func (b *bridge) id() string { return b.kind + " " + b.o.room }
+
+func (b *bridge) tryAgain(ctx context.Context) {
+	b.freed, b.retry = nil, nil
+	if b.active && !b.paused && b.t == nil {
+		b.takeOver(ctx)
+	}
+}
+
+// failed logs why a takeover failed, once per reason, and lets it be tried
+// again after a pause.
+func (b *bridge) failed(ctx context.Context, err error) {
+	level := slog.LevelDebug
+	if msg := err.Error(); msg != b.last {
+		b.last, level = msg, slog.LevelError
+	}
+	b.log.Log(ctx, level, b.kind+".zone", slog.String("err", err.Error()))
+	b.retry = time.After(b.o.retryPause())
+}
 
 func (b *bridge) takeOver(ctx context.Context) {
 	if b.t != nil {
 		return
 	}
+	b.freed, b.retry = nil, nil
 	t, err := resolve(ctx, b.log, b.o)
 	if err != nil {
-		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
-		again := make(chan struct{})
-		time.AfterFunc(retryDelay, func() { close(again) })
-		b.again = again
+		b.failed(ctx, err)
 		return
 	}
 	freed := b.owners.released() // before acquire, so that no release is missed
 	owner, ho, ok := b.owners.acquire(t.zone.UDN, b.id())
 	if !ok {
 		b.owners.wait(t.zone.UDN, b.id())
-		b.again = freed
-		b.log.Info(b.kind+".zone_busy", slog.String("zone", t.zone.UDN), slog.String("owner", owner))
+		b.freed = freed
+		b.retry = time.After(b.o.retryPause()) // the room can get another zone
+		b.putBackOrphans(ctx, t.zone.UDN)
+		if b.s != nil {
+			b.keep.later(b.s) //nolint:contextcheck // outlives the session
+			b.s = nil
+		}
+		if busy := t.zone.UDN + " " + owner; busy != b.busy {
+			b.busy = busy
+			b.log.Info(b.kind+".zone_busy", slog.String("zone", t.zone.UDN), slog.String("owner", owner))
+		}
 		return
+	}
+	waited := b.busy != ""
+	b.busy = ""
+	b.putBackOrphans(ctx, "") // of zones our room has left
+	giveUp := func() {
+		b.owners.release(t.zone.UDN, b.id())
+		if t.formed != nil {
+			unformZone(ctx, t.host, *t.formed, b.log)
+		}
 	}
 	var s *saved
 	if ho != nil {
@@ -320,19 +402,158 @@ func (b *bridge) takeOver(ctx context.Context) {
 			t.formed, t.woken = ho.t.formed, ho.t.woken // by the other receiver of our room
 		}
 		b.log.Info(b.kind+".zone_handed_over", slog.String("zone", t.zone.UDN))
-	} else if s, err = t.save(ctx, b.log); err != nil {
-		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
-		b.owners.release(t.zone.UDN, b.id())
+	} else if s, err = b.original(ctx, t, waited); err != nil {
+		giveUp()
+		b.failed(ctx, err)
 		return
 	}
+	if s == nil {
+		giveUp()
+		b.log.Info(b.kind+".zone_left", slog.String("reason", "another source was chosen"))
+		return
+	}
+	s.own, s.former = append(s.own, t.url), true
+	b.keep.keep(t, s) // before the first change
 	if err := t.start(ctx, b.log, b.volume); err != nil {
-		b.log.Error(b.kind+".zone", slog.String("err", err.Error()))
-		t.restore(ctx, b.log, s)
+		s.woken = t.woken
+		b.restore(ctx, t, s)
 		b.owners.release(t.zone.UDN, b.id())
+		b.failed(ctx, err)
 		return
 	}
-	b.t, b.s = t, s
+	t.learnSource(ctx, s)
+	s.former = false
+	b.keep.keep(t, s)
+	b.t, b.s, b.last = t, s, ""
+	b.away, b.stopped, b.idle = false, false, 0
 	b.playing.Store(true)
+}
+
+// original returns what t's room is to get back: what it has now, or what it
+// had before an earlier session that could not put it back. It returns nil if
+// the room is to be left alone, because somebody chose a source for it while
+// the session waited for the zone or the zone did not answer.
+func (b *bridge) original(ctx context.Context, t *target, waited bool) (*saved, error) {
+	if waited && t.formed == nil {
+		// Who ends a session stops the zone. If it plays, somebody else
+		// started that.
+		uri, state, err := t.now(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if state == "PLAYING" && !t.ours(uri) {
+			return nil, nil //nolint:nilnil // documented
+		}
+	}
+	s, err := t.save(ctx, b.log)
+	if err != nil {
+		return nil, err
+	}
+	uri := s.media.CurrentURI
+	former, outage := b.s, b.s != nil
+	b.s = nil
+	if !outage {
+		former = b.keep.inherit(t.zone.Room.UDN, uri)
+	}
+	switch {
+	case former == nil:
+		if t.ours(uri) {
+			// Left by a process that ended hard: what was there before is
+			// not known.
+			s.media = upnp.MediaInfo{}
+		}
+		return s, nil
+	case former.foreign(uri) && uri != former.media.CurrentURI:
+		b.keep.forget(former)
+		if outage {
+			return nil, nil //nolint:nilnil // documented
+		}
+		return s, nil
+	}
+	if former.formed && t.formed == nil {
+		t.formed = &t.zone.Room
+	}
+	t.woken = t.woken || former.woken
+	former.tries = 0
+	return former, nil
+}
+
+// look checks that the zone still plays our stream. After an outage of the
+// host or the speaker the room is taken again. Without one, a stop or another
+// source was chosen in the app, and the room is left to that.
+func (b *bridge) look(ctx context.Context) {
+	if b.t == nil || b.paused {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.o.restoreTimeout()/2)
+	defer cancel()
+	t := b.t
+	if b.away {
+		// The host's ports and the zones change.
+		o := b.o
+		o.formZone = false
+		now, err := resolve(ctx, b.log, o)
+		var nz *zone.NoZoneError
+		switch {
+		case errors.As(err, &nz):
+			b.takeAgain(ctx)
+			return
+		case err != nil:
+			return
+		case now.zone.UDN != t.zone.UDN:
+			b.takeAgain(ctx)
+			return
+		}
+		now.formed, now.woken = t.formed, t.woken
+		t = now
+	}
+	uri, state, err := t.now(ctx)
+	starting := state == "TRANSITIONING"
+	switch {
+	case err != nil:
+		if !b.away && ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) && !b.away {
+			b.away, b.idle = true, 0
+			b.log.Warn(b.kind+".zone_away", slog.String("err", err.Error()))
+		}
+	case b.s.foreign(uri):
+		b.leave()
+	case uri != "" && state == "PLAYING", uri != "" && starting && !b.away:
+		if b.away {
+			b.log.Info(b.kind + ".zone_back")
+		}
+		b.t, b.away, b.stopped = t, false, false
+	case b.away && starting && b.idle < 3:
+		b.idle++ // an address the host cannot reach stays like this
+	case b.away:
+		b.takeAgain(ctx)
+	case !b.stopped:
+		b.stopped = true
+		b.log.Info(b.kind+".zone_stopped", slog.String("state", state))
+	}
+}
+
+// takeAgain takes the room over anew after an outage and keeps what it had
+// before the session.
+func (b *bridge) takeAgain(ctx context.Context) {
+	b.log.Info(b.kind + ".zone_again")
+	b.lose()
+	b.takeOver(ctx)
+}
+
+// lose gives the zone up without touching it, and keeps what it had before.
+func (b *bridge) lose() {
+	b.s.formed, b.s.woken = b.t.formed != nil, b.t.woken
+	b.owners.release(b.t.zone.UDN, b.id())
+	b.t, b.away, b.stopped = nil, false, false
+	b.playing.Store(false)
+}
+
+// leave leaves the zone to the source somebody chose for it.
+func (b *bridge) leave() {
+	b.log.Info(b.kind+".zone_left", slog.String("reason", "another source was chosen"))
+	b.lose()
+	b.keep.forget(b.s)
+	b.s = nil
 }
 
 // end gives the zone up when the session ends: to another receiver of the
@@ -341,23 +562,61 @@ func (b *bridge) takeOver(ctx context.Context) {
 func (b *bridge) end(ctx context.Context, shutdown bool) {
 	b.stopWaiting(ctx)
 	if b.t == nil {
+		if b.s != nil { // lost in an outage
+			b.keep.later(b.s) //nolint:contextcheck // outlives the session
+			b.s = nil
+		}
 		return
 	}
-	if shutdown || !b.owners.handOff(b.t.zone.UDN, b.id(), &handoff{t: b.t, s: b.s}) {
-		b.t.restore(ctx, b.log, b.s)
-		b.owners.release(b.t.zone.UDN, b.id())
-	} else {
-		b.log.Info(b.kind+".zone_handed_off", slog.String("zone", b.t.zone.UDN))
+	rctx, cancel := b.o.restoreContext(ctx)
+	defer cancel()
+	if !shutdown {
+		if uri, _, err := b.t.now(rctx); err == nil && b.s.foreign(uri) {
+			b.leave()
+			return
+		}
 	}
-	b.t, b.s = nil, nil
+	t, s := b.t, b.s
+	if shutdown || !b.owners.handOff(t.zone.UDN, b.id(), &handoff{t: t, s: s}) {
+		b.restore(ctx, t, s)
+		b.owners.release(t.zone.UDN, b.id())
+	} else {
+		b.log.Info(b.kind+".zone_handed_off", slog.String("zone", t.zone.UDN))
+	}
+	b.t, b.s, b.away, b.stopped = nil, nil, false, false
 	b.playing.Store(false)
+}
+
+// restore puts a room back, or leaves that to the keeper if the room does
+// not answer. When the process ends, it tries for as long as there is time;
+// after that the file is left for the next start.
+func (b *bridge) restore(ctx context.Context, t *target, s *saved) {
+	rctx, cancel := b.o.restoreContext(ctx)
+	defer cancel()
+	err := t.restore(rctx, b.log, s)
+	for err != nil && ctx.Err() != nil && sleep(rctx, time.Second) == nil {
+		err = t.restore(rctx, b.log, s)
+	}
+	if err == nil {
+		b.keep.forget(s)
+		return
+	}
+	b.log.Warn("play.not_restored", slog.String("room", t.zone.Room.Name), slog.String("err", err.Error()))
+	s.formed, s.woken = t.formed != nil, t.woken
+	b.keep.later(s) //nolint:contextcheck // outlives the session
 }
 
 // stopWaiting withdraws from the zones we wait for.
 func (b *bridge) stopWaiting(ctx context.Context) {
-	b.again = nil
-	for _, ho := range b.owners.unwait(b.id()) {
-		ho.t.restore(ctx, b.log, ho.s) // handed to us, but we never took it
+	b.freed, b.retry, b.busy, b.last = nil, nil, "", ""
+	b.putBackOrphans(ctx, "")
+}
+
+// putBackOrphans withdraws from every zone but except. What was handed to
+// us there, but never taken, is put back.
+func (b *bridge) putBackOrphans(ctx context.Context, except string) {
+	for _, ho := range b.owners.unwait(b.id(), except) {
+		b.restore(ctx, ho.t, ho.s)
 	}
 }
 
@@ -452,18 +711,16 @@ func startAnnouncer(ctx context.Context, receivers bool, run func(context.Contex
 // announceInterval is the time between two mDNS queries of the announcer.
 const announceInterval = 30 * time.Second
 
-// speakerAddrs reads the addresses of all devices the host lists.
-func speakerAddrs(ctx context.Context, addr string) ([]netip.Addr, error) {
-	hc := &http.Client{Timeout: 5 * time.Second}
-	c, err := host.New("http://"+net.JoinHostPort(addr, strconv.Itoa(host.DefaultPort)), hc)
-	if err != nil {
-		return nil, err
+// speakerAddrs returns the function that reads the addresses of all devices
+// the host lists. It keeps to one client, and so to one session at the host.
+func speakerAddrs(c *host.Client) func(context.Context) ([]netip.Addr, error) {
+	return func(ctx context.Context) ([]netip.Addr, error) {
+		dl, err := c.ListDevices(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return deviceAddrs(dl), nil
 	}
-	dl, err := c.ListDevices(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return deviceAddrs(dl), nil
 }
 
 // deviceAddrs returns the distinct IPv4 addresses in the location URLs.

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -158,7 +159,7 @@ func TestSessionIdleAndVolume(t *testing.T) {
 		tick := time.NewTicker(5 * time.Millisecond)
 		defer tick.Stop()
 		for {
-			g.last.Store(time.Now().UnixNano())
+			g.touch(time.Now())
 			select {
 			case <-flowing.Done():
 				return
@@ -197,7 +198,7 @@ func TestSessionKeptWhileAudioFlows(t *testing.T) {
 	for done := false; !done; {
 		select {
 		case <-tick.C:
-			g.last.Store(time.Now().UnixNano())
+			g.touch(time.Now())
 		case ev := <-events:
 			t.Fatalf("event %+v while audio flows", ev)
 		case <-stop:
@@ -308,6 +309,53 @@ func TestSessionPause(t *testing.T) {
 	expect(Active)
 	raw <- rawEvent{kind: Paused}
 	expect(Paused)
-	g.last.Store(time.Now().Add(2 * drainTime).UnixNano()) // audio keeps coming
+	g.touch(time.Now().Add(2 * drainTime)) // audio keeps coming
 	expect(Resumed)
+}
+
+// Audio that comes back after the session ended for lack of it, as after an
+// outage of the Internet connection, starts it again; no hook call says so.
+func TestSessionReturnsWithTheAudio(t *testing.T) {
+	t.Parallel()
+	raw := make(chan rawEvent)
+	events := make(chan Event, 4)
+	g := &gain{}
+	go session(t.Context(), raw, events, g, 200*time.Millisecond, slog.New(slog.DiscardHandler))
+	expect := func(want EventKind) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got.Kind != want {
+				t.Fatalf("event = %s, want %s", got.Kind, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no event, want %s", want)
+		}
+	}
+	raw <- rawEvent{kind: Active}
+	expect(Active)
+	expect(Inactive) // no audio
+	g.touch(time.Now())
+	expect(Active)
+	// After a stop the rest in the pipe does not count.
+	expect(Inactive)
+	raw <- rawEvent{kind: Inactive}
+	g.touch(time.Now())
+	select {
+	case ev := <-events:
+		t.Fatalf("event %s after a stop", ev.Kind)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// Idle time is measured with the monotonic clock.
+func TestLastDataIsMonotonic(t *testing.T) {
+	t.Parallel()
+	g := &gain{r: bytes.NewReader(make([]byte, 4))}
+	if _, err := g.Read(make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if at := g.lastData(); !strings.Contains(at.String(), " m=") || time.Since(at) > time.Minute {
+		t.Errorf("last data %v, want a monotonic reading of now", at)
+	}
 }

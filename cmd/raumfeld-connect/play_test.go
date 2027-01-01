@@ -26,7 +26,7 @@ type fakeTransport struct {
 	asleep  int // LeaveStandby calls still needed
 	state   string
 	status  string
-	actions []string // without GetTransportInfo
+	actions []string // without the Get ones
 	noPlay  bool     // answer Play with 500
 }
 
@@ -40,6 +40,8 @@ func (f *fakeTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GetTransportInfo":
 		out = "<CurrentTransportState>" + f.state + "</CurrentTransportState><CurrentTransportStatus>" + f.status +
 			"</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"
+	case "GetMediaInfo":
+		out = "<NrTracks>0</NrTracks><MediaDuration></MediaDuration><CurrentURI></CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
 	case "LeaveStandby":
 		f.asleep--
 	case "Play":
@@ -52,7 +54,7 @@ func (f *fakeTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.state, f.status = "STOPPED", statusStandby
 		}
 	}
-	if action != "GetTransportInfo" {
+	if !strings.HasPrefix(action, "Get") {
 		f.actions = append(f.actions, action)
 	}
 	_, _ = fmt.Fprintf(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%[1]sResponse xmlns:u="%[2]s">%[3]s</u:%[1]sResponse></s:Body></s:Envelope>`,
@@ -87,7 +89,9 @@ func TestStartWakesRoomThatRefusesPlay(t *testing.T) {
 				t.Errorf("actions = %q, want %q", f.actions, c.want)
 			}
 			// The power state is unknown: standby again only if we woke it.
-			tg.restore(t.Context(), slog.New(slog.DiscardHandler), &saved{})
+			if err := tg.restore(t.Context(), slog.New(slog.DiscardHandler), &saved{}); err != nil {
+				t.Error(err)
+			}
 			if got := slices.Contains(f.actions, "EnterManualStandby"); got != (c.asleep > 0) {
 				t.Errorf("restore entered standby = %v, want %v", got, c.asleep > 0)
 			}

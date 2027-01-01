@@ -1,3 +1,50 @@
+# Unreleased
+
+## What's Changed
+
+### Changed
+
+- **A room plays again after an outage.** While a session lasts, the bridge
+  looks at the zone every 5 s. When the host or the speaker was away and the
+  zone no longer plays, the room is taken over again; before, it stayed
+  silent until the session was started anew.
+- **The Raumfeld app wins.** When somebody stops the room or chooses another
+  source in the app during a session, the bridge leaves it at that until the
+  next session. The end of the session no longer stops that source or sets
+  the volume.
+- **A room gets back what it had before a session, also later.** If the
+  speaker does not answer at the end of a session, the bridge tries again
+  until it does. What the room had is kept in a file of mode 0600 in the
+  service's state directory while the session lasts, so that a crash or a
+  power cut no longer loses it: the next start puts the room back.
+- A takeover that fails at any step is tried again every 5 s while the
+  session lasts, not only when the zone cannot be looked up. A receiver that
+  waits for a zone follows its room into another one.
+- A stream port that is taken ends the program with an error that names it,
+  so that systemd tries again. Before, the rooms appeared and stayed silent.
+- A receiver program that cannot be started no longer stops the other
+  rooms; it is tried again like one that ended.
+- Bridging with an empty `--host` (`RAUMFELD_HOST`) is an error and no longer
+  ends with status 0.
+- Installer: the unit has `Wants=` instead of `Requires=` for nqptp and
+  avahi-daemon, so that trouble with one of them does not take the service
+  down for good. An update tries the new program before it replaces the old
+  one, keeps that as `raumfeld-connect.bak`, and leaves IPv6 as it is. An
+  empty settings file starts the questions again.
+
+### Fixed
+
+- Installing a release before 0.4.0 wrote a unit with options it does not
+  know, and the service did not start.
+- A zone formed for a room is dissolved when the takeover fails after that.
+- A Spotify session that ended for lack of audio, as when the Internet
+  connection fails, returns with the audio. Setting the clock back no longer
+  ends a session.
+- Volume changes that come while a speaker does not answer are merged, so
+  that the end of the session does not wait for each.
+- `--spotify-announce` renews its announcements while the host is away, and
+  asks it in one session instead of a new one every 30 s.
+
 # Version 0.5.0 (2026-12-31)
 
 ## What's Changed

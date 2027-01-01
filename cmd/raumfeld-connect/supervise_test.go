@@ -62,7 +62,7 @@ func startBridges(ctx context.Context, t *testing.T, script string, rooms ...str
 			airplayRooms: rooms,
 			airplay:      airplay.Config{Bin: bin, Port: 7000, Buffer: time.Second},
 			maxVolume:    100,
-		}, playOptions{host: "127.0.0.1", port: freePort(t), volume: -1})
+		}, playOptions{host: "127.0.0.1", port: 0, volume: -1})
 	}()
 	return dir, log, res
 }
@@ -140,7 +140,7 @@ func TestStopIsCleanWhenTheReceiverEndsFirst(t *testing.T) {
 		},
 	}
 	s.up.Store(1)
-	if err := s.run(ctx, &instance{ctx: ctx, cancel: func() {}}); err != nil {
+	if err := s.run(ctx, &instance{ctx: ctx, cancel: func() {}}, nil); err != nil {
 		t.Errorf("run = %v, want nil", err)
 	}
 }
